@@ -332,8 +332,16 @@ export function createChannels(db: Database, hub?: EventHub) {
     return { ok: true, channelId };
   }
 
+  const isMember = (channelId: string, userId: string) => membership(channelId, userId) !== null;
+  /** System membership for attached companions (owner-authorized). */
+  function addMemberAsSystem(channelId: string, userId: string) {
+    db.query("INSERT OR IGNORE INTO channel_members (channel_id,user_id,role,joined_at) VALUES (?,?, 'member',?)").run(channelId, userId, Date.now());
+  }
+  function removeMemberAsSystem(channelId: string, userId: string) {
+    db.query("DELETE FROM channel_members WHERE channel_id=? AND user_id=?").run(channelId, userId);
+  }
   return {
-    membership, channelExists, getChannel, listChannels, members,
+    membership, isMember, addMemberAsSystem, removeMemberAsSystem, channelExists, getChannel, listChannels, members,
     createChannel, addMember, postMessage, listMessages, thread, markRead, search, listUsers,
     deleteChannel,
   };
