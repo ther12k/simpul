@@ -4,6 +4,7 @@ import { journalMode, openDb, recordSmoke } from "./db";
 import { createAuth, ORIGIN, type Role } from "./auth";
 import { createChannels } from "./channels";
 import { createEventHub } from "./events";
+import { createBot, type BotOpts } from "./bot";
 
 export const LUGAS_PIN = "83a95775aa4c28bc12afee60fa396ed34f1830e8";
 
@@ -64,10 +65,11 @@ const postMessageBody = z.object({
 const readBody = z.object({ messageId: z.number().int().positive().optional() });
 const channelParams = z.object({ id: z.string().min(1) });
 
-export function createApp(db = openDb()) {
+export function createApp(db = openDb(), botOpts: BotOpts = {}) {
   const auth = createAuth(db);
   const hub = createEventHub(db);
   const channels = createChannels(db, hub);
+  const bot = createBot(db, channels, botOpts);
   const fail = (r: { error?: string; status?: number }) =>
     problem(r.status!, { title: r.error!, status: r.status! });
   const { passkeys, sessions, csrf, authRate } = auth;
@@ -306,6 +308,10 @@ export function createApp(db = openDb()) {
             idempotencyKey: body.idempotencyKey ?? headerKey,
           });
           if ("error" in result) return fail(result);
+          if (!result.replayed) {
+            bot.ensureBot(ctx.session!.data.userId);
+            for (const j of bot.enqueueForMessage(result.message)) void bot.runJob(j.jobId);
+          }
           return json(result.replayed ? 200 : 201, { message: result.message, replayed: result.replayed });
         },
       }),
@@ -332,6 +338,33 @@ export function createApp(db = openDb()) {
           if ("error" in result) return fail(result);
           return json(200, result);
         },
+      }),
+    },
+    "/api/bot": {
+      GET: route({
+        before: [sessions.guard()],
+        handler: (ctx) => json(200, { bot: bot.ensureBot(ctx.session!.data.userId) }),
+      }),
+    },
+    "/api/bot/kill": {
+      POST: route({
+        before: [csrf, sessions.guard()],
+        body: z.object({ on: z.boolean(), scope: z.enum(["mine", "global"]).optional() }),
+        handler: (ctx) => {
+          const userId = ctx.session!.data.userId;
+          const body = ctx.body as { on: boolean; scope?: string };
+          const me = auth.getUser(userId);
+          if (body.scope === "global" && me?.role !== "admin")
+            return problem(403, { title: "Admin only", status: 403 });
+          bot.setKill(body.scope === "global" ? "global" : `bot:${userId}`, body.on, userId);
+          return json(200, { ok: true, killed: bot.killed(`bot:${userId}`) });
+        },
+      }),
+    },
+    "/api/bot/audit": {
+      GET: route({
+        before: [sessions.guard()],
+        handler: (ctx) => json(200, { audit: bot.auditLog(ctx.session!.data.userId) }),
       }),
     },
     "/api/search": {
