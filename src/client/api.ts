@@ -8,5 +8,13 @@ export function createSimpulTree(origin: string, headers?: Record<string, string
     "/health": ["get"],
     "/api/echo": ["post"],
     "/api/echo/:id": ["get"],
+    "/api/users": ["get"],
+    "/api/channels": ["get", "post"],
+    "/api/channels/:id": ["get"],
+    "/api/channels/:id/members": ["post"],
+    "/api/channels/:id/messages": ["get", "post"],
+    "/api/channels/:id/messages/:mid/thread": ["get"],
+    "/api/channels/:id/read": ["post"],
+    "/api/search": ["get"],
   } as const);
 }
