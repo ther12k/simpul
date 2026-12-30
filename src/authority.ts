@@ -13,9 +13,10 @@ export type Tier = 1 | 2 | 3;
 
 export const ACTION_TIERS: Record<string, Tier> = {
   "channel.list": 1, "channel.read": 1, "message.list": 1, "message.search": 1,
-  "task.list": 1, "task.read": 1, "approval.list": 1,
+  "task.list": 1, "task.read": 1, "approval.list": 1, "doc.list": 1, "doc.read": 1,
   "channel.create": 2, "channel.member_add": 2, "message.post": 2, "thread.reply": 2,
   "task.create": 2, "task.update": 2, "task.complete": 2, "task.checklist": 2,
+  "doc.upload": 2, "ui.present_doc": 2,
   "channel.delete": 3, "channel.member_remove": 3, "task.delete": 3,
 };
 export const tierOf = (action: string): Tier | null => ACTION_TIERS[action] ?? null;
@@ -24,15 +25,17 @@ export const tierOf = (action: string): Tier | null => ACTION_TIERS[action] ?? n
 const ACTION_SCOPE: Record<string, string> = {
   "channel.list": "read", "channel.read": "read", "message.list": "read",
   "message.search": "read", "task.list": "read", "task.read": "read", "approval.list": "read",
+  "doc.list": "read", "doc.read": "read",
   "message.post": "chat.write", "thread.reply": "chat.write",
   "channel.create": "structure.write", "channel.member_add": "structure.write",
   "channel.delete": "structure.write", "channel.member_remove": "structure.write",
   "task.create": "task.write", "task.update": "task.write", "task.complete": "task.write",
   "task.checklist": "task.write", "task.delete": "task.write",
+  "doc.upload": "doc.write", "ui.present_doc": "ui.present",
 };
 export const DEFAULT_SCOPES: Record<PrincipalType, string[]> = {
-  human: ["read", "chat.write", "structure.write", "task.write"],
-  bot_internal: ["read", "chat.write", "structure.write", "task.write"],
+  human: ["read", "chat.write", "structure.write", "task.write", "doc.write", "ui.present"],
+  bot_internal: ["read", "chat.write", "structure.write", "task.write", "doc.write", "ui.present"],
   bot_external: ["read", "chat.write"], // companion: talk, never act structurally
 };
 
