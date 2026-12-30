@@ -5,6 +5,7 @@ import {
   csrfGuard,
   createMemoryRateLimitStore,
   rateLimit,
+  type CeremonyBinding,
   type ChallengeStore,
   type PasskeyCredential,
   type SessionRecord,
@@ -40,13 +41,17 @@ export function migrateAuth(db: Database): void {
       created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS auth_challenges (
-      challenge TEXT PRIMARY KEY, expires_at INTEGER NOT NULL
+      challenge TEXT PRIMARY KEY, expires_at INTEGER NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'authentication', user_id TEXT
     );
     CREATE TABLE IF NOT EXISTS pending_registrations (
       challenge TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL,
       role TEXT NOT NULL, mode TEXT NOT NULL, expires_at INTEGER NOT NULL
     );
   `);
+  const cols = db.query("PRAGMA table_info(auth_challenges)").all() as { name: string }[];
+  if (!cols.some((c) => c.name === "kind")) db.exec("ALTER TABLE auth_challenges ADD COLUMN kind TEXT NOT NULL DEFAULT 'authentication'");
+  if (!cols.some((c) => c.name === "user_id")) db.exec("ALTER TABLE auth_challenges ADD COLUMN user_id TEXT");
 }
 
 function sessionStore(db: Database): SessionStore<SessionData> {
@@ -79,14 +84,18 @@ function sessionStore(db: Database): SessionStore<SessionData> {
 
 function challengeStore(db: Database): ChallengeStore {
   return {
-    put: (challenge, expiresAt) => {
+    put: (challenge, expiresAt, binding: CeremonyBinding) => {
       db.query("DELETE FROM auth_challenges WHERE expires_at < ?").run(Date.now());
-      db.query("INSERT OR REPLACE INTO auth_challenges VALUES (?,?)").run(challenge, expiresAt);
+      db.query("INSERT OR REPLACE INTO auth_challenges VALUES (?,?,?,?)")
+        .run(challenge, expiresAt, binding.kind, binding.userId ?? null);
     },
     take: (challenge) => {
-      const row = db.query("DELETE FROM auth_challenges WHERE challenge = ? RETURNING expires_at")
-        .get(challenge) as { expires_at: number } | null;
-      return row !== null && Date.now() < row.expires_at;
+      const row = db.query("DELETE FROM auth_challenges WHERE challenge = ? RETURNING *")
+        .get(challenge) as { expires_at: number; kind: string; user_id: string | null } | null;
+      if (!row || Date.now() >= row.expires_at) return undefined;
+      return row.kind === "registration"
+        ? { kind: "registration" as const, userId: row.user_id! }
+        : { kind: "authentication" as const, userId: row.user_id ?? undefined };
     },
   };
 }

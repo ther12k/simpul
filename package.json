@@ -11,7 +11,7 @@
     "smoke": "bun run scripts/smoke.ts"
   },
   "dependencies": {
-    "lugas": "github:ther12k/lugas#83a95775aa4c28bc12afee60fa396ed34f1830e8",
+    "lugas": "github:ther12k/lugas#de6e6529150ff21b3562cf881ce79a76048018c1",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "zod": "^4.4.3"

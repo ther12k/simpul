@@ -10,7 +10,7 @@ import { createTasks } from "./tasks";
 import { createDocs, MAX_DOC_BYTES } from "./docs";
 import { createAttach, type AttachOpts } from "./attach";
 
-export const LUGAS_PIN = "83a95775aa4c28bc12afee60fa396ed34f1830e8";
+export const LUGAS_PIN = "de6e6529150ff21b3562cf881ce79a76048018c1";
 
 
 const indexHtml = `<!doctype html>
@@ -211,6 +211,10 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
             });
           } catch {
             return problem(401, { title: "Passkey verification failed", status: 401 });
+          }
+          // Lugas #586: verify returns server-bound userId; never trust client userId.
+          if (credential.userId !== pending.user_id) {
+            return problem(401, { title: "Ceremony binding mismatch", status: 401 });
           }
           if (auth.credentialById(credential.credentialId)) {
             return problem(409, { title: "Credential already registered", status: 409 });
