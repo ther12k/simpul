@@ -3,6 +3,7 @@ import { z } from "zod";
 import { journalMode, openDb, recordSmoke } from "./db";
 import { createAuth, ORIGIN, type Role } from "./auth";
 import { createChannels } from "./channels";
+import { createEventHub } from "./events";
 
 export const LUGAS_PIN = "83a95775aa4c28bc12afee60fa396ed34f1830e8";
 
@@ -65,7 +66,8 @@ const channelParams = z.object({ id: z.string().min(1) });
 
 export function createApp(db = openDb()) {
   const auth = createAuth(db);
-  const channels = createChannels(db);
+  const hub = createEventHub(db);
+  const channels = createChannels(db, hub);
   const fail = (r: { error?: string; status?: number }) =>
     problem(r.status!, { title: r.error!, status: r.status! });
   const { passkeys, sessions, csrf, authRate } = auth;
@@ -364,14 +366,32 @@ export function createApp(db = openDb()) {
       GET: route({
         before: [sessions.guard()],
         handler: (ctx) => {
-          const msg = new URL(ctx.request.url).searchParams.get("msg") ?? "halo";
-          const lastEventId = Number(ctx.request.headers.get("last-event-id") ?? 0);
+          const userId = ctx.session!.data.userId;
+          const url = new URL(ctx.request.url);
+          const headerCursor = Number(ctx.request.headers.get("last-event-id") ?? NaN);
+          const queryCursor = Number(url.searchParams.get("lastEventId") ?? NaN);
+          const cursor = Number.isFinite(headerCursor) && headerCursor >= 0
+            ? Math.floor(headerCursor)
+            : Number.isFinite(queryCursor) && queryCursor >= 0 ? Math.floor(queryCursor) : 0;
           return sse({
             heartbeatMs: 15_000,
             start: (writer) => {
               writer.retry(3000);
-              if (lastEventId < 1) writer.send({ id: "1", event: "echo", data: { msg } });
-              writer.send({ event: "ready", data: { ok: true } });
+              // Subscribe first, buffer live events, replay durable ones,
+              // then flush buffer past the replay cursor: no gap, no dup.
+              const buffered: import("./events").StreamEvent[] = [];
+              let replaying = true;
+              const send = (e: import("./events").StreamEvent) =>
+                writer.send({ id: String(e.id), event: e.type, data: e });
+              const unsubscribe = hub.subscribe(userId, (e) => {
+                if (replaying) buffered.push(e); else send(e);
+              });
+              let last = cursor;
+              for (const e of hub.replay(userId, cursor)) { send(e); last = e.id; }
+              for (const e of buffered) if (e.id > last) { send(e); last = e.id; }
+              replaying = false;
+              writer.send({ event: "ready", data: { ok: true, cursor: last } });
+              return unsubscribe;
             },
           });
         },

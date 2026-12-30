@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { recordEvent, type EventHub, type StreamEvent } from "./events";
 
 /** Slice 1a: channels/workgroups/DMs, members, messages, threads,
  * mentions, FTS5 search, last_read cursors, idempotency.
@@ -73,7 +74,7 @@ const channelRow = (r: any): Channel => ({
   createdBy: r.created_by, createdAt: r.created_at, myRole: r.my_role, unread: r.unread ?? 0,
 });
 
-export function createChannels(db: Database) {
+export function createChannels(db: Database, hub?: EventHub) {
   migrateChannels(db);
 
   const membership = (channelId: string, userId: string) =>
@@ -132,7 +133,9 @@ export function createChannels(db: Database) {
             .run(id, uid, uid === input.creatorId ? "owner" : "member", Date.now());
         }
       })();
-      return { channel: getChannel(id, input.creatorId)!, created: true };
+      const channel = getChannel(id, input.creatorId)!;
+      hub?.publish([recordEvent(db, { type: "channel.created", channelId: id, actorId: input.creatorId, payload: { channel } })]);
+      return { channel, created: true };
     }
     if (!input.name?.trim()) return { error: "name required for channel/workgroup", status: 422 };
     const id = crypto.randomUUID();
@@ -144,7 +147,9 @@ export function createChannels(db: Database) {
         db.query("INSERT INTO channel_members VALUES (?,?,?,?,0)").run(id, uid, "member", Date.now());
       }
     })();
-    return { channel: getChannel(id, input.creatorId)!, created: true };
+    const channel = getChannel(id, input.creatorId)!;
+    hub?.publish([recordEvent(db, { type: "channel.created", channelId: id, actorId: input.creatorId, payload: { channel } })]);
+    return { channel, created: true };
   }
 
   function addMember(channelId: string, inviterId: string, userId: string, role: MemberRole) {
@@ -159,7 +164,9 @@ export function createChannels(db: Database) {
     if (!userExists(userId)) return { error: "User not found", status: 404 };
     if (membership(channelId, userId)) return { error: "Already a member", status: 409 };
     db.query("INSERT INTO channel_members VALUES (?,?,?,?,0)").run(channelId, userId, role, Date.now());
-    return { member: members(channelId).find((m) => m.id === userId)! };
+    const member = members(channelId).find((m) => m.id === userId)!;
+    hub?.publish([recordEvent(db, { type: "channel.member_added", channelId, actorId: inviterId, payload: { channelId, member } })]);
+    return { member };
   }
 
   const messageRow = (r: any): Message => ({
@@ -220,6 +227,7 @@ export function createChannels(db: Database) {
     }
     const mentions = parseMentions(input.channelId, input.body, input.mentionUserIds);
     let id = 0;
+    const pending: StreamEvent[] = [];
     db.transaction(() => {
       const row = db.query(`INSERT INTO messages
         (channel_id, author_id, parent_id, body, idempotency_key, created_at)
@@ -230,7 +238,20 @@ export function createChannels(db: Database) {
       for (const uid of mentions) {
         db.query("INSERT OR IGNORE INTO message_mentions VALUES (?,?)").run(id, uid);
       }
+      const message = getMessage(id)!;
+      pending.push(recordEvent(db, {
+        type: "message.created", channelId: input.channelId, actorId: input.authorId,
+        payload: { message },
+      }));
+      for (const uid of mentions) {
+        if (uid === input.authorId) continue;
+        pending.push(recordEvent(db, {
+          type: "mention", channelId: input.channelId, actorId: input.authorId,
+          targetUserId: uid, payload: { message },
+        }));
+      }
     })();
+    hub?.publish(pending);
     return { message: getMessage(id)!, replayed: false };
   }
 
