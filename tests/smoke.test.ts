@@ -70,7 +70,7 @@ describe("slice 0a smoke", () => {
     expect(resolveBindHost(undefined)).toBe("127.0.0.1");
     expect(resolveBindHost("")).toBe("127.0.0.1");
     expect(resolveBindHost("::1")).toBe("::1");
-    expect(resolveBindHost("localhost")).toBe("localhost");
+    expect(() => resolveBindHost("localhost")).toThrow(/loopback-only/);
     expect(() => resolveBindHost("0.0.0.0")).toThrow(/loopback-only/);
     expect(() => resolveBindHost("192.168.1.10")).toThrow(/loopback-only/);
     expect(new URL(base).hostname).toBe("127.0.0.1");

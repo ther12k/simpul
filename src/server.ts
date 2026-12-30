@@ -5,7 +5,9 @@ import { app } from "./app";
 // explicitly so the dev server can never be exposed on a public interface;
 // HOST may only select another loopback address. Lift this restriction only
 // together with the identity slice, never by deploying slice 0a as-is.
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
+// Numeric loopback only: a name like "localhost" can resolve to a
+// non-loopback address under hostile/broken host configuration.
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1"]);
 
 export function resolveBindHost(host: string | undefined = process.env.HOST): string {
   const bind = host?.trim() || "127.0.0.1";
