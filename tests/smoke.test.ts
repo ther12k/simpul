@@ -6,10 +6,11 @@ import { join } from "node:path";
 process.env.SIMPUL_DB = join(mkdtempSync(join(tmpdir(), "simpul-")), "test.db");
 const { app, LUGAS_PIN } = await import("../src/app");
 const { createSimpulTree } = await import("../src/client/api");
+const { resolveBindHost } = await import("../src/server");
 
 let server: ReturnType<typeof app.serve>;
 let base: string;
-beforeAll(() => { server = app.serve({ port: 0 }); base = String(server.url); });
+beforeAll(() => { server = app.serve({ hostname: resolveBindHost(undefined), port: 0 }); base = String(server.url); });
 afterAll(() => server.stop(true));
 
 describe("slice 0a smoke", () => {
@@ -63,5 +64,51 @@ describe("slice 0a smoke", () => {
     const res = await fetch(base);
     expect(res.status).toBe(200);
     expect(await res.text()).toContain("Simpul");
+  });
+
+  test("bind host is loopback-only by default and refuses public hosts", () => {
+    expect(resolveBindHost(undefined)).toBe("127.0.0.1");
+    expect(resolveBindHost("")).toBe("127.0.0.1");
+    expect(resolveBindHost("::1")).toBe("::1");
+    expect(resolveBindHost("localhost")).toBe("localhost");
+    expect(() => resolveBindHost("0.0.0.0")).toThrow(/loopback-only/);
+    expect(() => resolveBindHost("192.168.1.10")).toThrow(/loopback-only/);
+    expect(new URL(base).hostname).toBe("127.0.0.1");
+  });
+
+  test("manual smoke script asserts payload and exits 0 only on success", async () => {
+    const proc = Bun.spawn(["bun", "run", "scripts/smoke.ts", base], {
+      cwd: join(import.meta.dir, ".."),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    expect(code).toBe(0);
+    expect(out).toContain("SMOKE-OK");
+  });
+
+  test("manual smoke script exits nonzero without SMOKE-OK on bad payload", async () => {
+    const stub = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => Response.json({ ok: false }, { status: 500 }),
+    });
+    try {
+      const proc = Bun.spawn(["bun", "run", "scripts/smoke.ts", String(stub.url)], {
+        cwd: join(import.meta.dir, ".."),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [out, err, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(code).not.toBe(0);
+      expect(out).not.toContain("SMOKE-OK");
+      expect(err).toContain("SMOKE-FAIL");
+    } finally {
+      stub.stop(true);
+    }
   });
 });
