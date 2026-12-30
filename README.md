@@ -17,7 +17,7 @@ bun run build:client
 bun run dev        # http://localhost:3000
 bun run typecheck && bun test
 ```
-Lugas pinned git dependency `83a95775aa4c28bc12afee60fa396ed34f1830e8`; friction in [lugas-feedback-ledger.md](lugas-feedback-ledger.md). SQLite WAL at `data/simpul.db` (`SIMPUL_DB` override).
+Lugas pinned git dependency `de6e6529150ff21b3562cf881ce79a76048018c1`; friction in [lugas-feedback-ledger.md](lugas-feedback-ledger.md). SQLite WAL at `data/simpul.db` (`SIMPUL_DB` override).
 
 ## Auth (slice 0b)
 Passkey register/login (Lugas passkey + session + CSRF), SQLite-persistent
