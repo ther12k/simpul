@@ -38,20 +38,19 @@ describe("slice 0a smoke", () => {
     if (posted.ok) expect(posted.data.text).toBe("halo");
   });
 
-  test("SSE echo + replay cursor", async () => {
-    const res = await fetch(`${base}api/events?msg=halo`, { headers: { cookie } });
+  test("SSE stream ready + cursor (slice 1b durable events)", async () => {
+    const res = await fetch(`${base}api/events`, { headers: { cookie } });
     expect(res.status).toBe(200);
     const reader = res.body!.getReader();
-    const first = await reader.read();
-    const text = new TextDecoder().decode(first.value);
-    expect(text).toContain("halo");
+    let text = "";
+    while (!text.includes("event: ready")) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      text += new TextDecoder().decode(chunk.value);
+    }
     await reader.cancel();
-    const replay = await fetch(`${base}api/events?msg=halo`, { headers: { "last-event-id": "1", cookie } });
-    const r2 = replay.body!.getReader();
-    const chunk = new TextDecoder().decode((await r2.read()).value);
-    expect(chunk).not.toContain("halo");
-    expect(chunk).toContain("ready");
-    await r2.cancel();
+    expect(text).toContain('"cursor"');
+    expect((await fetch(`${base}api/events`)).status).toBe(401);
   });
 
   test("upload echo with sha256", async () => {

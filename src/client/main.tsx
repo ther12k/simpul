@@ -1,6 +1,11 @@
 import { createRoot } from "react-dom/client";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { subscribeSse } from "lugas/client";
 import { createSimpulTree } from "./api";
+
+type User = { id: string; name: string; role: string };
+type Channel = { id: string; kind: string; name: string | null; topic: string | null; unread: number; myRole: string };
+type Message = { id: number; channelId: string; authorId: string; authorName: string; parentId: number | null; body: string; mentions: string[]; createdAt: number };
 
 const b64urlToBytes = (s: string) =>
   Uint8Array.from(atob(s.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
@@ -16,24 +21,134 @@ async function post(path: string, body: unknown) {
   if (!res.ok) throw new Error(data.title ?? `HTTP ${res.status}`);
   return data;
 }
+const getJson = async (path: string) => {
+  const res = await fetch(path, { credentials: "include" });
+  const data = await res.json().catch(() => ({})) as any;
+  if (!res.ok) throw new Error(data.title ?? `HTTP ${res.status}`);
+  return data;
+};
+
+const DEMO = new URLSearchParams(location.search).has("demo");
+const demoChannels: Channel[] = [
+  { id: "c1", kind: "channel", name: "umum", topic: "Pengumuman tim", unread: 2, myRole: "owner" },
+  { id: "c2", kind: "channel", name: "gerbang-ocr", topic: "Seal + best-frame", unread: 0, myRole: "member" },
+  { id: "w1", kind: "workgroup", name: "WG Solution", topic: "Standup harian", unread: 5, myRole: "member" },
+  { id: "d1", kind: "dm", name: "Budi", topic: null, unread: 1, myRole: "member" },
+];
+const demoMessages: Message[] = [
+  { id: 1, channelId: "c1", authorId: "u2", authorName: "Budi", parentId: null, body: "Pagi semua, gate out 8083 sudah live semalam.", mentions: [], createdAt: Date.now() - 36e5 },
+  { id: 2, channelId: "c1", authorId: "u1", authorName: "Rizky", parentId: null, body: "@Budi tolong cek dokumen seal terakhir, saya present ke depan.", mentions: ["u2"], createdAt: Date.now() - 18e5 },
+  { id: 3, channelId: "c1", authorId: "u3", authorName: "Citra", parentId: 2, body: "Siap, thread ini ya biar rapi.", mentions: [], createdAt: Date.now() - 9e5 },
+];
+
+const css = `
+:root{--bg:#0a0a0a;--panel:#141414;--panel2:#1c1c1c;--line:#2a2a2a;--text:#f2f2f2;--muted:#9a9a9a;--accent:#d4d4d4;--on-accent:#111;--bubble:#1f1f1f;--mine:#333}
+[data-theme=light]{--bg:#f4f4f2;--panel:#fff;--panel2:#ececea;--line:#ddd;--text:#1a1a1a;--muted:#6b7280;--accent:#475569;--on-accent:#fff;--bubble:#fff;--mine:#e2e8f0}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--text)}
+button{cursor:pointer;border:1px solid var(--line);background:var(--panel2);color:var(--text);border-radius:8px;padding:7px 12px}
+button.primary{background:var(--accent);color:var(--on-accent);border-color:transparent;font-weight:600}
+input,select,textarea{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:9px 11px;font:inherit}
+.layout{display:grid;grid-template-columns:280px 1fr;height:100dvh}
+.layout.with-thread{grid-template-columns:280px 1fr 340px}
+.side{background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+.side h1{font-size:20px;margin:0}.brand{display:flex;justify-content:space-between;align-items:center;padding:16px;border-bottom:1px solid var(--line)}
+.list{overflow:auto;padding:10px;flex:1}.group{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.08em;margin:14px 8px 6px}
+.chan{display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;border:0;background:transparent;padding:9px 10px;border-radius:8px;color:var(--text)}
+.chan:hover{background:var(--panel2)}.chan.active{background:var(--panel2);font-weight:600}
+.badge{background:var(--accent);color:var(--on-accent);border-radius:999px;min-width:20px;text-align:center;font-size:11px;padding:1px 6px;font-weight:700}
+.main{display:flex;flex-direction:column;min-width:0;min-height:0}
+.head{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:10px}
+.head h2{margin:0;font-size:17px}.topic{color:var(--muted);font-size:13px}
+.msgs{flex:1;overflow:auto;padding:18px;display:flex;flex-direction:column;gap:14px}
+.msg{max-width:720px}.msg .who{font-weight:600;font-size:13px}.msg .when{color:var(--muted);font-size:11px;margin-left:8px}
+.msg .body{background:var(--bubble);border:1px solid var(--line);border-radius:12px;padding:9px 12px;margin-top:4px;white-space:pre-wrap;word-break:break-word}
+.msg.mine{align-self:flex-end}.msg.mine .body{background:var(--mine)}
+.msg .acts{margin-top:4px}.msg .acts button{padding:2px 8px;font-size:12px}
+.composer{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line)}.composer textarea{flex:1;resize:none;height:44px}
+.thread{border-left:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;min-height:0}
+.bottomnav{display:none}.toast{position:fixed;top:14px;right:14px;background:var(--accent);color:var(--on-accent);padding:10px 14px;border-radius:10px;font-weight:600;z-index:9}
+.auth{max-width:360px;margin:12vh auto;padding:28px;background:var(--panel);border:1px solid var(--line);border-radius:16px;display:grid;gap:10px}
+@media(max-width:760px){
+ .layout,.layout.with-thread{grid-template-columns:1fr;padding-bottom:58px}
+ .side{display:none}.side.mobile-open{display:flex;position:fixed;inset:0 0 58px 0;z-index:5}
+ .thread{position:fixed;inset:0 0 58px 0;z-index:6}
+ .bottomnav{display:flex;position:fixed;left:0;right:0;bottom:0;height:58px;background:var(--panel);border-top:1px solid var(--line);z-index:7}
+ .bottomnav button{flex:1;border:0;background:transparent;border-radius:0;font-size:13px}
+ .bottomnav button.active{font-weight:700;text-decoration:underline}
+}
+`;
 
 function App() {
-  const [status, setStatus] = useState("checking…");
-  const [user, setUser] = useState<any>(null);
+  const [theme, setTheme] = useState(localStorage.getItem("simpul-theme") ?? "dark");
+  const [user, setUser] = useState<User | null>(DEMO ? { id: "u1", name: "Rizky", role: "admin" } : null);
   const [bootstrap, setBootstrap] = useState(false);
-  const [name, setName] = useState("");
-  const [inviteCode, setInviteCode] = useState("");
-  const [error, setError] = useState("");
+  const [name, setName] = useState(""); const [inviteCode, setInviteCode] = useState("");
+  const [error, setError] = useState(""); const [toast, setToast] = useState("");
+  const [channels, setChannels] = useState<Channel[]>(DEMO ? demoChannels : []);
+  const [users, setUsers] = useState<User[]>(DEMO ? [{ id: "u2", name: "Budi", role: "member" }, { id: "u3", name: "Citra", role: "member" }] : []);
+  const [activeId, setActiveId] = useState<string | null>(DEMO ? "c1" : null);
+  const [messages, setMessages] = useState<Message[]>(DEMO ? demoMessages : []);
+  const [draft, setDraft] = useState(""); const [threadRoot, setThreadRoot] = useState<Message | null>(DEMO && innerWidth > 760 ? demoMessages[1]! : null);
+  const [threadReplies, setThreadReplies] = useState<Message[]>(DEMO ? [demoMessages[2]!] : []);
+  const [threadDraft, setThreadDraft] = useState("");
+  const [mobileView, setMobileView] = useState<"chats" | "chat" | "people">("chat");
+  const [newName, setNewName] = useState(""); const [newKind, setNewKind] = useState("channel");
+  const activeRef = useRef<string | null>(activeId); activeRef.current = activeId;
+  const active = channels.find((c) => c.id === activeId) ?? null;
 
-  const refresh = async () => {
-    const s = await (await fetch("/api/auth/status", { credentials: "include" })).json() as any;
-    setUser(s.user); setBootstrap(s.bootstrap);
-  };
-  useEffect(() => {
-    const api = createSimpulTree(location.origin);
-    api.health.get().then((r) => setStatus(r.ok ? `ok · lugas ${r.data.lugas.slice(0, 8)} · db ${r.data.journalMode}` : `error ${r.status}`));
-    refresh().catch(() => {});
+  useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem("simpul-theme", theme); }, [theme]);
+
+  const refreshChannels = useCallback(async () => {
+    if (DEMO) return;
+    const [c, u] = await Promise.all([getJson("/api/channels"), getJson("/api/users")]);
+    setChannels(c.channels); setUsers(u.users);
+    setActiveId((cur) => cur ?? c.channels[0]?.id ?? null);
   }, []);
+
+  const openChannel = useCallback(async (id: string) => {
+    setActiveId(id); setMobileView("chat"); setThreadRoot(null);
+    if (DEMO) return;
+    const data = await getJson(`/api/channels/${id}/messages?limit=200`);
+    setMessages(data.messages);
+    await post(`/api/channels/${id}/read`, {}).catch(() => {});
+    setChannels((cs) => cs.map((c) => c.id === id ? { ...c, unread: 0 } : c));
+  }, []);
+
+  useEffect(() => {
+    if (DEMO) return;
+    createSimpulTree(location.origin).health.get().catch(() => {});
+    getJson("/api/auth/status").then((s) => { setUser(s.user); setBootstrap(s.bootstrap); }).catch(() => {});
+  }, []);
+  useEffect(() => { if (user && !DEMO) refreshChannels().catch((e) => setError(e.message)); }, [user, refreshChannels]);
+  useEffect(() => { if (activeId && !DEMO && messages.length === 0) openChannel(activeId).catch(() => {}); }, [activeId]); // eslint-disable-line
+
+  // Realtime: durable SSE with Last-Event-ID replay (lugas subscribeSse).
+  useEffect(() => {
+    if (!user || DEMO) return;
+    const sub = subscribeSse<any>("/api/events", {
+      credentials: "include",
+      onEvent: (ev) => {
+        const data = ev.data;
+        if (ev.event === "message.created") {
+          const m = data.payload.message as Message;
+          if (m.channelId === activeRef.current) {
+            setMessages((ms) => ms.some((x) => x.id === m.id) ? ms : [...ms, m]);
+            if (m.parentId) setThreadReplies((rs) => rs.some((x) => x.id === m.id) ? rs : [...rs, m]);
+            post(`/api/channels/${m.channelId}/read`, { messageId: m.id }).catch(() => {});
+          } else {
+            setChannels((cs) => cs.map((c) => c.id === m.channelId && m.authorId !== user.id
+              ? { ...c, unread: c.unread + 1 } : c));
+          }
+        } else if (ev.event === "mention") {
+          setToast(`@${data.payload.message.authorName} mentioned you`);
+          setTimeout(() => setToast(""), 4000);
+        } else if (ev.event === "channel.created" || ev.event === "channel.member_added") {
+          refreshChannels().catch(() => {});
+        }
+      },
+    });
+    return () => sub.close();
+  }, [user, refreshChannels]);
 
   const register = async () => {
     setError("");
@@ -43,22 +158,14 @@ function App() {
       options.user.id = b64urlToBytes(options.user.id);
       options.excludeCredentials = (options.excludeCredentials ?? []).map((c: any) => ({ ...c, id: b64urlToBytes(c.id) }));
       const cred = await (navigator as any).credentials.create({ publicKey: options });
-      const resp = cred.response;
-      await post("/api/auth/register/verify", {
-        userId, challenge,
-        response: {
-          id: cred.id,
-          response: {
-            clientDataJSON: bytesToB64url(resp.clientDataJSON),
-            attestationObject: bytesToB64url(resp.attestationObject),
-            transports: resp.getTransports?.() ?? [],
-          },
-        },
-      });
-      await refresh();
+      await post("/api/auth/register/verify", { userId, challenge, response: { id: cred.id, response: {
+        clientDataJSON: bytesToB64url(cred.response.clientDataJSON),
+        attestationObject: bytesToB64url(cred.response.attestationObject),
+        transports: cred.response.getTransports?.() ?? [],
+      } } });
+      const s = await getJson("/api/auth/status"); setUser(s.user);
     } catch (e: any) { setError(e.message ?? String(e)); }
   };
-
   const login = async () => {
     setError("");
     try {
@@ -66,48 +173,133 @@ function App() {
       options.challenge = b64urlToBytes(options.challenge);
       options.allowCredentials = (options.allowCredentials ?? []).map((c: any) => ({ ...c, id: b64urlToBytes(c.id) }));
       const cred = await (navigator as any).credentials.get({ publicKey: options });
-      const resp = cred.response;
-      await post("/api/auth/login/verify", {
-        challenge,
-        response: {
-          id: cred.id,
-          response: {
-            clientDataJSON: bytesToB64url(resp.clientDataJSON),
-            authenticatorData: bytesToB64url(resp.authenticatorData),
-            signature: bytesToB64url(resp.signature),
-            userHandle: resp.userHandle ? bytesToB64url(resp.userHandle) : null,
-          },
-        },
-      });
-      await refresh();
+      await post("/api/auth/login/verify", { challenge, response: { id: cred.id, response: {
+        clientDataJSON: bytesToB64url(cred.response.clientDataJSON),
+        authenticatorData: bytesToB64url(cred.response.authenticatorData),
+        signature: bytesToB64url(cred.response.signature),
+        userHandle: cred.response.userHandle ? bytesToB64url(cred.response.userHandle) : null,
+      } } });
+      const s = await getJson("/api/auth/status"); setUser(s.user);
     } catch (e: any) { setError(e.message ?? String(e)); }
   };
 
-  const logout = async () => { await post("/api/auth/logout", {}).catch(() => {}); await refresh(); };
+  const send = async (parentId?: number) => {
+    const body = (parentId ? threadDraft : draft).trim();
+    if (!body || !activeId) return;
+    if (DEMO) {
+      const m: Message = { id: Date.now(), channelId: activeId, authorId: user!.id, authorName: user!.name, parentId: parentId ?? null, body, mentions: [], createdAt: Date.now() };
+      setMessages((ms) => [...ms, m]); if (parentId) setThreadReplies((r) => [...r, m]);
+    } else {
+      const data = await post(`/api/channels/${activeId}/messages`, { body, parentId, idempotencyKey: crypto.randomUUID() });
+      setMessages((ms) => ms.some((x) => x.id === data.message.id) ? ms : [...ms, data.message]);
+      if (parentId) setThreadReplies((r) => r.some((x) => x.id === data.message.id) ? r : [...r, data.message]);
+    }
+    if (parentId) setThreadDraft(""); else setDraft("");
+  };
 
-  return (
-    <main style={{ fontFamily: "system-ui", background: "#111", color: "#eee", minHeight: "100vh", padding: 24 }}>
-      <h1>Simpul</h1>
-      <p>Team chat + workgroups + personal AI bot.</p>
-      <p>Slice 0b passkey auth · {status}</p>
-      {user ? (
-        <div>
-          <p>Logged in as <b>{user.name}</b> ({user.role})</p>
-          <button onClick={register}>Add another passkey</button>{" "}
-          <button onClick={logout}>Logout</button>
-        </div>
-      ) : (
-        <div style={{ display: "grid", gap: 8, maxWidth: 320 }}>
-          <p>{bootstrap ? "First user becomes admin. Register your passkey:" : "Login with passkey, or register with invite code:"}</p>
-          <input placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} />
-          {!bootstrap && <input placeholder="Invite code (register only)" value={inviteCode} onChange={(e) => setInviteCode(e.target.value)} />}
-          <button onClick={register}>Register passkey</button>
-          <button onClick={login}>Login with passkey</button>
-        </div>
-      )}
-      {error && <p style={{ color: "#f88" }}>{error}</p>}
-    </main>
+  const openThread = async (m: Message) => {
+    setThreadRoot(m);
+    if (DEMO) { setThreadReplies(messages.filter((x) => x.parentId === m.id)); return; }
+    const data = await getJson(`/api/channels/${m.channelId}/messages/${m.id}/thread`);
+    setThreadReplies(data.replies);
+  };
+
+  const createChannel = async () => {
+    if (!newName.trim()) return;
+    if (DEMO) { const c = { id: `c${Date.now()}`, kind: newKind, name: newName, topic: null, unread: 0, myRole: "owner" }; setChannels((cs) => [...cs, c]); setNewName(""); return; }
+    const data = await post("/api/channels", { kind: newKind, name: newName });
+    setNewName(""); await refreshChannels(); openChannel(data.channel.id);
+  };
+  const openDm = async (other: User) => {
+    if (DEMO) return;
+    const data = await post("/api/channels", { kind: "dm", memberIds: [other.id] });
+    await refreshChannels(); openChannel(data.channel.id);
+  };
+
+  if (!user) return (<><style>{css}</style><main className="auth">
+    <h1>Simpul</h1><p>Team chat + workgroups + personal AI bot.</p>
+    <p>{bootstrap ? "First user becomes admin. Register your passkey:" : "Login with passkey, or register with invite code:"}</p>
+    <input placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} />
+    {!bootstrap && <input placeholder="Invite code (register only)" value={inviteCode} onChange={(e) => setInviteCode(e.target.value)} />}
+    <button className="primary" onClick={register}>Register passkey</button>
+    <button onClick={login}>Login with passkey</button>
+    <button onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? "Light" : "Dark"} theme</button>
+    {error && <p style={{ color: "#e11" }}>{error}</p>}
+  </main></>);
+
+  const group = (kind: string, label: string) => (
+    <div key={kind}><div className="group">{label}</div>
+      {channels.filter((c) => c.kind === kind).map((c) => (
+        <button key={c.id} className={`chan ${c.id === activeId ? "active" : ""}`} onClick={() => openChannel(c.id)}>
+          <span>{kind === "dm" ? "@" : kind === "workgroup" ? "▦" : "#"} {c.name ?? "DM"}</span>
+          {c.unread > 0 && <span className="badge">{c.unread}</span>}
+        </button>))}
+    </div>
   );
+  const msgView = (m: Message, inThread = false) => (
+    <div key={m.id} className={`msg ${m.authorId === user.id ? "mine" : ""}`}>
+      <span className="who">{m.authorName}</span>
+      <span className="when">{new Date(m.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+      <div className="body">{m.body}</div>
+      {!inThread && <div className="acts"><button onClick={() => openThread(m)}>Thread{messages.some((x) => x.parentId === m.id) ? ` · ${messages.filter((x) => x.parentId === m.id).length}` : ""}</button></div>}
+    </div>
+  );
+
+  return (<><style>{css}</style>
+    {toast && <div className="toast">{toast}</div>}
+    <div className={`layout ${threadRoot ? "with-thread" : ""}`}>
+      <aside className={`side ${mobileView !== "chat" ? "mobile-open" : ""}`}>
+        <div className="brand"><h1>Simpul</h1>
+          <button onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? "☀" : "☾"}</button></div>
+        <div className="list">
+          {mobileView === "people" ? (<><div className="group">People — tap for DM</div>
+            {users.filter((u) => u.id !== user.id).map((u) => (
+              <button key={u.id} className="chan" onClick={() => openDm(u)}><span>@ {u.name}</span></button>))}</>)
+          : (<>{group("channel", "Channels")}{group("workgroup", "Workgroups")}{group("dm", "Direct messages")}
+            <div className="group">New</div>
+            <div style={{ display: "grid", gap: 6, padding: "0 4px" }}>
+              <input placeholder="Name" value={newName} onChange={(e) => setNewName(e.target.value)} />
+              <select value={newKind} onChange={(e) => setNewKind(e.target.value)}>
+                <option value="channel">Channel</option><option value="workgroup">Workgroup</option>
+              </select>
+              <button className="primary" onClick={createChannel}>Create</button>
+            </div></>)}
+        </div>
+        <div style={{ padding: 12, borderTop: "1px solid var(--line)", fontSize: 13 }}>
+          {user.name} ({user.role}){DEMO ? " · demo" : ""}{" "}
+          {!DEMO && <button onClick={async () => { await post("/api/auth/logout", {}).catch(() => {}); setUser(null); }}>Logout</button>}
+        </div>
+      </aside>
+      <main className="main">
+        <div className="head"><div>
+          <h2>{active ? `${active.kind === "dm" ? "@" : "#"} ${active.name ?? "DM"}` : "Pick a channel"}</h2>
+          {active?.topic && <div className="topic">{active.topic}</div>}
+        </div><span className="topic">realtime SSE</span></div>
+        <div className="msgs">{messages.filter((m) => !m.parentId || DEMO).map((m) => msgView(m))}</div>
+        <div className="composer">
+          <textarea placeholder={`Message ${active?.name ?? ""}… @mention works`} value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }} />
+          <button className="primary" onClick={() => send()}>Send</button>
+        </div>
+      </main>
+      {threadRoot && <aside className="thread">
+        <div className="head"><h2>Thread</h2><button onClick={() => setThreadRoot(null)}>Close</button></div>
+        <div className="msgs">{msgView(threadRoot, true)}{threadReplies.map((m) => msgView(m, true))}</div>
+        <div className="composer">
+          <textarea placeholder="Reply in thread…" value={threadDraft} onChange={(e) => setThreadDraft(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(threadRoot.id); } }} />
+          <button className="primary" onClick={() => send(threadRoot.id)}>Reply</button>
+        </div>
+      </aside>}
+    </div>
+    <nav className="bottomnav">
+      <button className={mobileView === "chats" ? "active" : ""} onClick={() => setMobileView("chats")}>Chats{channels.reduce((a, c) => a + c.unread, 0) > 0 ? ` (${channels.reduce((a, c) => a + c.unread, 0)})` : ""}</button>
+      <button className={mobileView === "chat" ? "active" : ""} onClick={() => setMobileView("chat")}>Chat</button>
+      <button className={mobileView === "people" ? "active" : ""} onClick={() => setMobileView("people")}>People</button>
+      <button onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? "Light" : "Dark"}</button>
+    </nav>
+  </>);
 }
 
 createRoot(document.getElementById("root")!).render(<App />);
