@@ -47,3 +47,10 @@ bootstrap again. No email/password recovery by design in phase 1.
 - External companion: `POST /api/bot/companions` (token shown once), then
   `Authorization: Bearer <token>` on `/api/companion/action`. Read/post
   allowed channels only; internal actions 403; `suggest.*` needs owner approval.
+
+## Runbook (slice 6)
+- Run: `bun install && bun run build:client && bun run dev` (env: SIMPUL_DB, SIMPUL_FILES_DIR, SIMPUL_LUNA_*)
+- Backup: `bun run scripts/backup.ts [out-dir]` — VACUUM INTO snapshot + files + manifest sha256
+- Restore: `bun run scripts/restore.ts <backup-dir>` — hash-verified, refuses corrupt backup; stop server first
+- Retention: `purgeOld(db, days)` stream/audit/challenges; `deleteChannelData` / `deleteUserData` in src/retention.ts
+- E2E acceptance: `bun test tests/e2e.test.ts` passkey→channel→bot task→doc present→approval + backup drill
