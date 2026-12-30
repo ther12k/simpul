@@ -1,5 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { Channels, Message } from "./channels";
+import { createAuthority, type Authority } from "./authority";
+import { createTasks, type Tasks } from "./tasks";
 
 /** Slice 2: internal bot runtime. Personal bot per user (bot_internal),
  * Luna CCS default via OpenAI-compatible adapter, env-configured.
@@ -45,11 +47,12 @@ export function lunaAdapter(env = process.env): ModelAdapter {
 }
 const safeJson = (s: unknown) => { try { return JSON.parse(String(s ?? "{}")); } catch { return {}; } };
 
-export const TOOLS = ["channel.create", "message.post", "thread.reply", "task.create"] as const;
+export const TOOLS = ["channel.create", "channel.delete", "message.post", "thread.reply", "task.create", "task.list", "task.update"] as const;
 
 export type BotOpts = {
   adapter?: ModelAdapter; maxToolCalls?: number; timeoutMs?: number;
   dailyCap?: number; debounceMs?: number; now?: () => number;
+  authority?: Authority; tasks?: Tasks;
 };
 
 export function migrateBot(db: Database): void {
@@ -91,6 +94,8 @@ export function createBot(db: Database, channels: Channels, opts: BotOpts = {}) 
   const dailyCap = opts.dailyCap ?? Number(process.env.SIMPUL_BOT_DAILY_CAP ?? 100);
   const debounceMs = opts.debounceMs ?? 2_000;
   const now = opts.now ?? Date.now;
+  const authority = opts.authority ?? createAuthority(db, { now });
+  const tasks = opts.tasks ?? createTasks(db, authority, { now });
 
   const audit = (actorId: string, ownerId: string | null, action: string, target?: string, detail?: unknown) =>
     db.query("INSERT INTO audit_logs (actor_id,owner_id,action,target,detail,at) VALUES (?,?,?,?,?,?)")
@@ -119,6 +124,8 @@ export function createBot(db: Database, channels: Channels, opts: BotOpts = {}) 
         db.query("INSERT OR IGNORE INTO principals VALUES (?,?,NULL,?)")
           .run(ownerId, "human", now());
       })();
+      authority.ensurePrincipal(botId, "bot_internal", ownerId);
+      authority.ensurePrincipal(ownerId, "human");
       audit(botId, ownerId, "bot.created", botId);
     }
     return { id: botId, ownerId, type: "bot_internal" as const, killed: killed(botId) };
@@ -161,6 +168,19 @@ export function createBot(db: Database, channels: Channels, opts: BotOpts = {}) 
 
   function execTool(botId: string, ownerId: string, channelId: string, call: ToolCall): unknown {
     const a = call.args as any;
+    const targetChannel = call.name === "channel.create" ? null
+      : (a.channelId ?? channelId) as string;
+    const decision = authority.authorize({ actorId: botId, action: call.name, channelId: targetChannel,
+      requireRole: call.name === "channel.delete" ? ["owner", "admin"] : undefined });
+    if (!decision.allow) throw new Error(`Denied: ${decision.reason}`);
+    if (decision.needsApproval) {
+      const approval = authority.requestApproval({
+        action: call.name, args: { ...a, channelId: targetChannel },
+        requestedBy: botId, approverId: ownerId, channelId: targetChannel,
+      });
+      return { approvalRequired: true, approvalId: approval.id, action: call.name,
+        expiresAt: approval.expiresAt, note: "Owner must approve exact args within 15 minutes." };
+    }
     switch (call.name) {
       case "channel.create": {
         const r = channels.createChannel({ kind: a.kind ?? "channel", name: a.name, topic: a.topic,
@@ -169,7 +189,7 @@ export function createBot(db: Database, channels: Channels, opts: BotOpts = {}) 
         return { channelId: r.channel.id };
       }
       case "message.post": {
-        const r = channels.postMessage({ channelId: a.channelId ?? channelId, authorId: botId, body: String(a.body ?? "") });
+        const r = channels.postMessage({ channelId: targetChannel!, authorId: botId, body: String(a.body ?? "") });
         if ("error" in r) throw new Error(r.error);
         return { messageId: r.message.id };
       }
@@ -179,10 +199,23 @@ export function createBot(db: Database, channels: Channels, opts: BotOpts = {}) 
         return { messageId: r.message.id };
       }
       case "task.create": {
-      const id = crypto.randomUUID();
-        db.query("INSERT INTO tasks (id,channel_id,title,assignee_id,created_by,created_at) VALUES (?,?,?,?,?,?)")
-          .run(id, channelId, String(a.title ?? "Untitled"), a.assigneeId ?? ownerId, botId, now());
-        return { taskId: id };
+        const r = tasks.createTask({ actorId: botId, channelId, title: String(a.title ?? ""),
+          description: a.description, assigneeId: a.assigneeId ?? ownerId,
+          dueAt: a.dueAt ?? null, checklist: a.checklist });
+        if ("error" in r) throw new Error(r.error);
+        return { taskId: r.task.id, task: r.task };
+      }
+      case "task.list": {
+        const r = tasks.listTasks(botId, { channelId, status: a.status });
+        if ("error" in r) throw new Error(r.error);
+        return { tasks: r.tasks };
+      }
+      case "task.update": {
+        const r = tasks.updateTask(botId, String(a.taskId ?? ""), {
+          title: a.title, description: a.description, assigneeId: a.assigneeId,
+          dueAt: a.dueAt, status: a.status });
+        if ("error" in r) throw new Error(r.error);
+        return { task: r.task };
       }
       default: throw new Error(`Unknown tool ${call.name}`);
     }
