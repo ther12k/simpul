@@ -1,0 +1,17 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": ["bun"],
+    "paths": {
+      "lugas": ["./node_modules/lugas/src/index.ts"],
+      "lugas/client": ["./node_modules/lugas/src/client/index.ts"]
+    }
+  },
+  "include": ["src", "scripts", "tests"]
+}
