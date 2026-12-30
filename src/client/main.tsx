@@ -5,6 +5,8 @@ import { createSimpulTree } from "./api";
 
 type User = { id: string; name: string; role: string };
 type Channel = { id: string; kind: string; name: string | null; topic: string | null; unread: number; myRole: string };
+type Approval = { id: string; action: string; args: any; requestedBy: string; expiresAt: number; status: string };
+type Task = { id: string; channelId: string | null; title: string; assigneeId: string | null; status: string; dueAt: number | null; checklist: { id: string; title: string; done: boolean }[] };
 type Message = { id: number; channelId: string; authorId: string; authorName: string; parentId: number | null; body: string; mentions: string[]; createdAt: number };
 
 const b64urlToBytes = (s: string) =>
@@ -66,6 +68,9 @@ input,select,textarea{background:var(--panel);color:var(--text);border:1px solid
 .msg .acts{margin-top:4px}.msg .acts button{padding:2px 8px;font-size:12px}
 .composer{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line)}.composer textarea{flex:1;resize:none;height:44px}
 .thread{border-left:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;min-height:0}
+.card{border:1px solid var(--line);background:var(--panel);border-radius:12px;padding:12px;margin:10px 18px}
+.card h3{margin:0 0 6px;font-size:14px}.card .meta{color:var(--muted);font-size:12px;word-break:break-all}
+.task{display:flex;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line);font-size:13px}
 .bottomnav{display:none}.toast{position:fixed;top:14px;right:14px;background:var(--accent);color:var(--on-accent);padding:10px 14px;border-radius:10px;font-weight:600;z-index:9}
 .auth{max-width:360px;margin:12vh auto;padding:28px;background:var(--panel);border:1px solid var(--line);border-radius:16px;display:grid;gap:10px}
 @media(max-width:760px){
@@ -93,6 +98,9 @@ function App() {
   const [threadDraft, setThreadDraft] = useState("");
   const [mobileView, setMobileView] = useState<"chats" | "chat" | "people">("chat");
   const [newName, setNewName] = useState(""); const [newKind, setNewKind] = useState("channel");
+  const [approvals, setApprovals] = useState<Approval[]>(DEMO ? [{ id: "a1", action: "channel.delete", args: { channelId: "c2" }, requestedBy: "bot:u1", expiresAt: Date.now() + 9e5, status: "pending" }] : []);
+  const [tasks, setTasks] = useState<Task[]>(DEMO ? [{ id: "t1", channelId: "c1", title: "Cek seal terakhir", assigneeId: "u2", status: "open", dueAt: null, checklist: [{ id: "i1", title: "Foto rear", done: true }, { id: "i2", title: "Lapor", done: false }] }] : []);
+  const [taskTitle, setTaskTitle] = useState("");
   const activeRef = useRef<string | null>(activeId); activeRef.current = activeId;
   const active = channels.find((c) => c.id === activeId) ?? null;
 
@@ -119,7 +127,12 @@ function App() {
     createSimpulTree(location.origin).health.get().catch(() => {});
     getJson("/api/auth/status").then((s) => { setUser(s.user); setBootstrap(s.bootstrap); }).catch(() => {});
   }, []);
-  useEffect(() => { if (user && !DEMO) refreshChannels().catch((e) => setError(e.message)); }, [user, refreshChannels]);
+  const refreshWork = useCallback(async () => {
+    if (DEMO) return;
+    const [a, tk] = await Promise.all([getJson("/api/approvals"), getJson("/api/tasks")]);
+    setApprovals(a.approvals); setTasks(tk.tasks);
+  }, []);
+  useEffect(() => { if (user && !DEMO) { refreshChannels().catch((e) => setError(e.message)); refreshWork().catch(() => {}); } }, [user, refreshChannels, refreshWork]);
   useEffect(() => { if (activeId && !DEMO && messages.length === 0) openChannel(activeId).catch(() => {}); }, [activeId]); // eslint-disable-line
 
   // Realtime: durable SSE with Last-Event-ID replay (lugas subscribeSse).
@@ -210,6 +223,23 @@ function App() {
     const data = await post("/api/channels", { kind: newKind, name: newName });
     setNewName(""); await refreshChannels(); openChannel(data.channel.id);
   };
+  const decideApproval = async (id: string, ok: boolean) => {
+    if (DEMO) { setApprovals((as) => as.filter((a) => a.id !== id)); return; }
+    await post(`/api/approvals/${id}/${ok ? "approve" : "reject"}`, {});
+    await Promise.all([refreshWork(), refreshChannels()]);
+  };
+  const createTask = async () => {
+    if (!taskTitle.trim() || !activeId) return;
+    if (DEMO) { setTasks((ts) => [...ts, { id: `t${Date.now()}`, channelId: activeId, title: taskTitle, assigneeId: user!.id, status: "open", dueAt: null, checklist: [] }]); setTaskTitle(""); return; }
+    await post("/api/tasks", { channelId: activeId, title: taskTitle, assigneeId: user!.id });
+    setTaskTitle(""); await refreshWork();
+  };
+  const patchTask = async (task: Task, patch: any) => {
+    if (DEMO) { setTasks((ts) => ts.map((x) => x.id === task.id ? { ...x, ...patch } : x)); return; }
+    const res = await fetch(`/api/tasks/${task.id}`, { method: "PATCH", credentials: "include",
+      headers: { "content-type": "application/json" }, body: JSON.stringify(patch) });
+    if (res.ok) await refreshWork();
+  };
   const openDm = async (other: User) => {
     if (DEMO) return;
     const data = await post("/api/channels", { kind: "dm", memberIds: [other.id] });
@@ -275,6 +305,33 @@ function App() {
           <h2>{active ? `${active.kind === "dm" ? "@" : "#"} ${active.name ?? "DM"}` : "Pick a channel"}</h2>
           {active?.topic && <div className="topic">{active.topic}</div>}
         </div><span className="topic">realtime SSE</span></div>
+        {approvals.map((a) => (
+          <div key={a.id} className="card" role="alert">
+            <h3>Approval needed: {a.action}</h3>
+            <div className="meta">Requested by {a.requestedBy} · exact args {JSON.stringify(a.args)} · expires {new Date(a.expiresAt).toLocaleTimeString()}</div>
+            <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+              <button className="primary" onClick={() => decideApproval(a.id, true)}>Approve once</button>
+              <button onClick={() => decideApproval(a.id, false)}>Reject</button>
+            </div>
+          </div>))}
+        <div className="card">
+          <h3>Tasks{active ? ` · ${active.name ?? ""}` : ""}</h3>
+          {tasks.filter((tk) => !activeId || tk.channelId === activeId || tk.channelId === null).map((tk) => (
+            <div key={tk.id} className="task">
+              <input type="checkbox" checked={tk.status === "done"} aria-label={`Complete ${tk.title}`}
+                onChange={(e) => patchTask(tk, { status: e.target.checked ? "done" : "open" })} />
+              <span style={{ flex: 1, textDecoration: tk.status === "done" ? "line-through" : "none" }}>
+                {tk.title}{tk.checklist.length ? ` (${tk.checklist.filter((c) => c.done).length}/${tk.checklist.length})` : ""}
+                {tk.dueAt ? ` · due ${new Date(tk.dueAt).toLocaleDateString()}` : ""}</span>
+              <span className="meta">{tk.status}</span>
+            </div>))}
+          <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+            <input style={{ flex: 1 }} placeholder="New task in this channel…" value={taskTitle}
+              onChange={(e) => setTaskTitle(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") createTask(); }} />
+            <button className="primary" onClick={createTask}>Add task</button>
+          </div>
+        </div>
         <div className="msgs">{messages.filter((m) => !m.parentId || DEMO).map((m) => msgView(m))}</div>
         <div className="composer">
           <textarea placeholder={`Message ${active?.name ?? ""}… @mention works`} value={draft}

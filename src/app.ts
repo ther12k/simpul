@@ -5,6 +5,8 @@ import { createAuth, ORIGIN, type Role } from "./auth";
 import { createChannels } from "./channels";
 import { createEventHub } from "./events";
 import { createBot, type BotOpts } from "./bot";
+import { createAuthority } from "./authority";
+import { createTasks } from "./tasks";
 
 export const LUGAS_PIN = "83a95775aa4c28bc12afee60fa396ed34f1830e8";
 
@@ -64,12 +66,43 @@ const postMessageBody = z.object({
 });
 const readBody = z.object({ messageId: z.number().int().positive().optional() });
 const channelParams = z.object({ id: z.string().min(1) });
+const taskBody = z.object({
+  channelId: z.string().min(1).nullable().optional(),
+  title: z.string().trim().min(1).max(280),
+  description: z.string().max(4000).nullable().optional(),
+  assigneeId: z.string().min(1).nullable().optional(),
+  dueAt: z.number().int().positive().nullable().optional(),
+  checklist: z.array(z.string().trim().min(1).max(280)).max(50).optional(),
+});
+const taskPatchBody = z.object({
+  title: z.string().trim().min(1).max(280).optional(),
+  description: z.string().max(4000).nullable().optional(),
+  assigneeId: z.string().min(1).nullable().optional(),
+  dueAt: z.number().int().positive().nullable().optional(),
+  status: z.enum(["open", "doing", "done", "cancelled"]).optional(),
+});
 
 export function createApp(db = openDb(), botOpts: BotOpts = {}) {
   const auth = createAuth(db);
   const hub = createEventHub(db);
   const channels = createChannels(db, hub);
-  const bot = createBot(db, channels, botOpts);
+  const authority = createAuthority(db);
+  const tasks = createTasks(db, authority);
+  const bot = createBot(db, channels, { ...botOpts, authority, tasks });
+  /** Execute an approved Tier3 action with its stored exact args only. */
+  const executeApproved = (action: string, args: Record<string, unknown>) => {
+    if (action === "channel.delete") {
+      const r = channels.deleteChannel(String(args.channelId ?? ""));
+      if ("error" in r) throw new Error(r.error);
+      return r;
+    }
+    if (action === "task.delete") {
+      const r = tasks.deleteTask(String(args.actorId ?? ""), String(args.taskId ?? ""));
+      if ("error" in r) throw new Error(r.error);
+      return r;
+    }
+    throw new Error(`No executor for ${action}`);
+  };
   const fail = (r: { error?: string; status?: number }) =>
     problem(r.status!, { title: r.error!, status: r.status! });
   const { passkeys, sessions, csrf, authRate } = auth;
@@ -365,6 +398,135 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}) {
       GET: route({
         before: [sessions.guard()],
         handler: (ctx) => json(200, { audit: bot.auditLog(ctx.session!.data.userId) }),
+      }),
+    },
+    "/api/channels/:id/delete": {
+      POST: route({
+        before: [csrf, sessions.guard()],
+        params: channelParams,
+        handler: (ctx) => {
+          // Human owner/admin direct = their own approval, audited Tier3.
+          const userId = ctx.session!.data.userId;
+          const decision = authority.authorize({ actorId: userId, action: "channel.delete",
+            channelId: ctx.params.id, requireRole: ["owner", "admin"] });
+          if (!decision.allow) return problem(403, { title: decision.reason, status: 403 });
+          const r = channels.deleteChannel(ctx.params.id);
+          if ("error" in r) return fail(r);
+          authority.audit(userId, null, "channel.delete", ctx.params.id);
+          return json(200, r);
+        },
+      }),
+    },
+    "/api/approvals": {
+      GET: route({
+        before: [sessions.guard()],
+        query: z.object({ status: z.enum(["pending", "consumed", "rejected", "expired", "failed"]).optional() }),
+        handler: (ctx) => json(200, { approvals: authority.listApprovals(ctx.session!.data.userId, ctx.query.status ?? "pending") }),
+      }),
+    },
+    "/api/approvals/:id/approve": {
+      POST: route({
+        before: [csrf, sessions.guard()],
+        params: channelParams,
+        handler: (ctx) => {
+          const r = authority.approve(ctx.params.id, ctx.session!.data.userId, executeApproved);
+          if ("error" in r) return problem(r.status!, { title: r.error, status: r.status! });
+          return json(200, { approval: r.approval, result: r.result });
+        },
+      }),
+    },
+    "/api/approvals/:id/reject": {
+      POST: route({
+        before: [csrf, sessions.guard()],
+        params: channelParams,
+        handler: (ctx) => {
+          const r = authority.reject(ctx.params.id, ctx.session!.data.userId);
+          if ("error" in r) return problem(r.status!, { title: r.error, status: r.status! });
+          return json(200, { approval: r.approval });
+        },
+      }),
+    },
+    "/api/tasks": {
+      GET: route({
+        before: [sessions.guard()],
+        query: z.object({ channelId: z.string().min(1).optional(),
+          assigneeId: z.string().min(1).optional(),
+          status: z.enum(["open", "doing", "done", "cancelled"]).optional() }),
+        handler: (ctx) => {
+          const r = tasks.listTasks(ctx.session!.data.userId, ctx.query);
+          if ("error" in r) return fail(r);
+          return json(200, { tasks: r.tasks });
+        },
+      }),
+      POST: route({
+        before: [csrf, sessions.guard()],
+        body: taskBody,
+        handler: (ctx) => {
+          const r = tasks.createTask({ actorId: ctx.session!.data.userId, ...(ctx.body as any) });
+          if ("error" in r) return fail(r);
+          return json(201, { task: r.task });
+        },
+      }),
+    },
+    "/api/tasks/:id": {
+      GET: route({
+        before: [sessions.guard()],
+        params: channelParams,
+        handler: (ctx) => {
+          const r = tasks.getTask(ctx.session!.data.userId, ctx.params.id);
+          if ("error" in r) return fail(r);
+          return json(200, { task: r.task });
+        },
+      }),
+      PATCH: route({
+        before: [csrf, sessions.guard()],
+        params: channelParams,
+        body: taskPatchBody,
+        handler: (ctx) => {
+          const r = tasks.updateTask(ctx.session!.data.userId, ctx.params.id, ctx.body as any);
+          if ("error" in r) return fail(r);
+          return json(200, { task: r.task });
+        },
+      }),
+      DELETE: route({
+        before: [csrf, sessions.guard()],
+        params: channelParams,
+        handler: (ctx) => {
+          const userId = ctx.session!.data.userId;
+          const existing = tasks.getTask(userId, ctx.params.id);
+          if ("error" in existing) return fail(existing);
+          const decision = authority.authorize({ actorId: userId, action: "task.delete",
+            channelId: existing.task.channelId });
+          if (!decision.allow) return problem(403, { title: decision.reason, status: 403 });
+          const r = tasks.deleteTask(userId, ctx.params.id);
+          if ("error" in r) return fail(r);
+          return json(200, r);
+        },
+      }),
+    },
+    "/api/tasks/:id/checklist": {
+      POST: route({
+        before: [csrf, sessions.guard()],
+        params: channelParams,
+        body: z.object({ title: z.string().trim().min(1).max(280) }),
+        handler: (ctx) => {
+          const r = tasks.addChecklist(ctx.session!.data.userId, ctx.params.id, (ctx.body as any).title);
+          if ("error" in r) return fail(r);
+          return json(201, { task: r.task });
+        },
+      }),
+    },
+    "/api/tasks/:id/checklist/:itemId": {
+      PATCH: route({
+        before: [csrf, sessions.guard()],
+        params: z.object({ id: z.string().min(1), itemId: z.string().min(1) }),
+        body: z.object({ done: z.boolean() }),
+        handler: (ctx) => {
+          const r = tasks.toggleChecklist(ctx.session!.data.userId, ctx.params.id,
+            ctx.params.itemId, (ctx.body as any).done);
+          if ("error" in r) return fail(r);
+          return json(200, { task: r.task });
+        },
       }),
     },
     "/api/search": {

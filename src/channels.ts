@@ -320,9 +320,22 @@ export function createChannels(db: Database, hub?: EventHub) {
     (db.query("SELECT id, name, role FROM users ORDER BY name").all() as any[])
       .map((r) => ({ id: r.id, name: r.name, role: r.role }));
 
+  /** Tier3 destructive: caller gated by authority/approval. Cascade
+   * removes members/messages/mentions; tasks in channel are detached. */
+  function deleteChannel(channelId: string) {
+    const channel = channelExists(channelId);
+    if (!channel) return { error: "Channel not found", status: 404 };
+    db.transaction(() => {
+      try { db.query("UPDATE tasks SET channel_id=NULL WHERE channel_id=?").run(channelId); } catch {}
+      db.query("DELETE FROM channels WHERE id=?").run(channelId);
+    })();
+    return { ok: true, channelId };
+  }
+
   return {
     membership, channelExists, getChannel, listChannels, members,
     createChannel, addMember, postMessage, listMessages, thread, markRead, search, listUsers,
+    deleteChannel,
   };
 }
 

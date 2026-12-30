@@ -1,0 +1,187 @@
+import type { Database } from "bun:sqlite";
+import type { Authority } from "./authority";
+
+/** Slice 3: full tasks — assign human/bot, checklist, due, status.
+ * Access deny-default: channel member, or creator/assignee for
+ * channel-less tasks. Writes go through authority tiers + audit. */
+
+export type TaskStatus = "open" | "doing" | "done" | "cancelled";
+export type Task = {
+  id: string; channelId: string | null; title: string; description: string | null;
+  assigneeId: string | null; createdBy: string; status: TaskStatus;
+  dueAt: number | null; createdAt: number; updatedAt: number; completedAt: number | null;
+  checklist: { id: string; title: string; done: boolean; position: number }[];
+};
+
+export function migrateTasks(db: Database): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY, channel_id TEXT, title TEXT NOT NULL,
+    assignee_id TEXT, created_by TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open',
+    created_at INTEGER NOT NULL)`);
+  const cols = (db.query("PRAGMA table_info(tasks)").all() as any[]).map((c) => c.name);
+  const add = (name: string, ddl: string) => {
+    if (!cols.includes(name)) db.exec(`ALTER TABLE tasks ADD COLUMN ${ddl}`);
+  };
+  add("description", "description TEXT");
+  add("due_at", "due_at INTEGER");
+  add("updated_at", "updated_at INTEGER");
+  add("completed_at", "completed_at INTEGER");
+  db.exec(`CREATE TABLE IF NOT EXISTS task_checklist (
+    id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, position INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS tasks_channel ON tasks(channel_id, status, due_at);
+    CREATE INDEX IF NOT EXISTS tasks_assignee ON tasks(assignee_id, status, due_at);`);
+}
+
+export function createTasks(db: Database, authority: Authority, opts: { now?: () => number } = {}) {
+  migrateTasks(db);
+  const now = opts.now ?? Date.now;
+  const err = (error: string, status: number) => ({ error, status });
+  const userExists = (id: string) => db.query("SELECT id FROM users WHERE id=?").get(id) !== null;
+  const isMember = (channelId: string, userId: string) =>
+    db.query("SELECT 1 FROM channel_members WHERE channel_id=? AND user_id=?").get(channelId, userId) !== null;
+
+  const row = (r: any): Task => ({
+    id: r.id, channelId: r.channel_id, title: r.title, description: r.description,
+    assigneeId: r.assignee_id, createdBy: r.created_by, status: r.status,
+    dueAt: r.due_at, createdAt: r.created_at, updatedAt: r.updated_at ?? r.created_at,
+    completedAt: r.completed_at,
+    checklist: (db.query("SELECT * FROM task_checklist WHERE task_id=? ORDER BY position, created_at")
+      .all(r.id) as any[]).map((c) => ({ id: c.id, title: c.title, done: !!c.done, position: c.position })),
+  });
+  const raw = (id: string) => db.query("SELECT * FROM tasks WHERE id=?").get(id) as any;
+  const canAccess = (r: any, actorId: string) =>
+    r.created_by === actorId || r.assignee_id === actorId ||
+    (r.channel_id !== null && isMember(r.channel_id, actorId));
+
+  function createTask(input: {
+    actorId: string; channelId?: string | null; title: string; description?: string;
+    assigneeId?: string | null; dueAt?: number | null; checklist?: string[];
+  }) {
+    if (!input.title?.trim()) return err("title required", 422);
+    const channelId = input.channelId ?? null;
+    const decision = authority.authorize({ actorId: input.actorId, action: "task.create", channelId });
+    if (!decision.allow) return err(decision.reason, 403);
+    if (channelId && !db.query("SELECT id FROM channels WHERE id=?").get(channelId))
+      return err("Channel not found", 404);
+    const assigneeId = input.assigneeId ?? null;
+    if (assigneeId) {
+      if (!userExists(assigneeId)) return err(`Unknown assignee ${assigneeId}`, 404);
+      if (channelId && !isMember(channelId, assigneeId))
+        return err("Assignee is not a channel member", 422);
+    }
+    const id = crypto.randomUUID();
+    db.transaction(() => {
+      db.query(`INSERT INTO tasks (id,channel_id,title,description,assignee_id,created_by,status,due_at,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,'open',?,?,?)`)
+        .run(id, channelId, input.title.trim(), input.description ?? null, assigneeId,
+          input.actorId, input.dueAt ?? null, now(), now());
+      (input.checklist ?? []).forEach((title, i) => {
+        if (title.trim()) db.query("INSERT INTO task_checklist VALUES (?,?,?,?,?,?)")
+          .run(crypto.randomUUID(), id, title.trim(), 0, i, now());
+      });
+    })();
+    authority.audit(input.actorId, authority.principal(input.actorId)?.owner_id ?? null,
+      "task.create", id, { title: input.title, assigneeId, channelId });
+    return { task: row(raw(id)) };
+  }
+
+  function listTasks(actorId: string, filter: { channelId?: string; assigneeId?: string; status?: string } = {}) {
+    const decision = authority.authorize({ actorId, action: "task.list", channelId: filter.channelId ?? null });
+    if (!decision.allow) return err(decision.reason, 403);
+    const rows = db.query(`SELECT * FROM tasks WHERE
+      (created_by=? OR assignee_id=? OR (channel_id IS NOT NULL AND EXISTS
+        (SELECT 1 FROM channel_members m WHERE m.channel_id=tasks.channel_id AND m.user_id=?)))
+      ${filter.channelId ? "AND channel_id=?" : ""} ${filter.assigneeId ? "AND assignee_id=?" : ""}
+      ${filter.status ? "AND status=?" : ""}
+      ORDER BY (due_at IS NULL), due_at, created_at LIMIT 200`)
+      .all(actorId, actorId, actorId,
+        ...(filter.channelId ? [filter.channelId] : []),
+        ...(filter.assigneeId ? [filter.assigneeId] : []),
+        ...(filter.status ? [filter.status] : [])) as any[];
+    return { tasks: rows.map(row) };
+  }
+
+  function getTask(actorId: string, id: string) {
+    const r = raw(id);
+    if (!r) return err("Task not found", 404);
+    if (!canAccess(r, actorId)) return err("Not allowed", 403);
+    return { task: row(r) };
+  }
+
+  function updateTask(actorId: string, id: string, patch: {
+    title?: string; description?: string | null; assigneeId?: string | null;
+    dueAt?: number | null; status?: TaskStatus;
+  }) {
+    const r = raw(id);
+    if (!r) return err("Task not found", 404);
+    if (!canAccess(r, actorId)) return err("Not allowed", 403);
+    const action = patch.status === "done" ? "task.complete" : "task.update";
+    const decision = authority.authorize({ actorId, action, channelId: r.channel_id });
+    if (!decision.allow) return err(decision.reason, 403);
+    if (patch.assigneeId) {
+      if (!userExists(patch.assigneeId)) return err(`Unknown assignee ${patch.assigneeId}`, 404);
+      if (r.channel_id && !isMember(r.channel_id, patch.assigneeId))
+        return err("Assignee is not a channel member", 422);
+    }
+    if (patch.title !== undefined && !patch.title.trim()) return err("title required", 422);
+    const status = patch.status ?? r.status;
+    db.query(`UPDATE tasks SET title=?, description=?, assignee_id=?, due_at=?, status=?,
+      completed_at=?, updated_at=? WHERE id=?`)
+      .run(patch.title?.trim() ?? r.title,
+        patch.description !== undefined ? patch.description : r.description,
+        patch.assigneeId !== undefined ? patch.assigneeId : r.assignee_id,
+        patch.dueAt !== undefined ? patch.dueAt : r.due_at,
+        status,
+        status === "done" ? (r.completed_at ?? now()) : null,
+        now(), id);
+    authority.audit(actorId, authority.principal(actorId)?.owner_id ?? null,
+      action, id, { patch });
+    return { task: row(raw(id)) };
+  }
+
+  function addChecklist(actorId: string, taskId: string, title: string) {
+    const r = raw(taskId);
+    if (!r) return err("Task not found", 404);
+    if (!canAccess(r, actorId)) return err("Not allowed", 403);
+    const decision = authority.authorize({ actorId, action: "task.checklist", channelId: r.channel_id });
+    if (!decision.allow) return err(decision.reason, 403);
+    if (!title?.trim()) return err("title required", 422);
+    const pos = (db.query("SELECT COALESCE(MAX(position),-1)+1 p FROM task_checklist WHERE task_id=?")
+      .get(taskId) as any).p;
+    const id = crypto.randomUUID();
+    db.query("INSERT INTO task_checklist VALUES (?,?,?,?,?,?)").run(id, taskId, title.trim(), 0, pos, now());
+    authority.audit(actorId, null, "task.checklist_add", taskId, { title });
+    return { task: row(raw(taskId)) };
+  }
+
+  function toggleChecklist(actorId: string, taskId: string, itemId: string, done: boolean) {
+    const r = raw(taskId);
+    if (!r) return err("Task not found", 404);
+    if (!canAccess(r, actorId)) return err("Not allowed", 403);
+    const decision = authority.authorize({ actorId, action: "task.checklist", channelId: r.channel_id });
+    if (!decision.allow) return err(decision.reason, 403);
+    const updated = db.query("UPDATE task_checklist SET done=? WHERE id=? AND task_id=? RETURNING id")
+      .get(done ? 1 : 0, itemId, taskId);
+    if (!updated) return err("Checklist item not found", 404);
+    authority.audit(actorId, null, "task.checklist_toggle", taskId, { itemId, done });
+    return { task: row(raw(taskId)) };
+  }
+
+  /** Tier3: caller (human direct, or approved bot request) already gated. */
+  function deleteTask(actorId: string, id: string) {
+    const r = raw(id);
+    if (!r) return err("Task not found", 404);
+    if (!canAccess(r, actorId)) return err("Not allowed", 403);
+    db.transaction(() => {
+      db.query("DELETE FROM task_checklist WHERE task_id=?").run(id);
+      db.query("DELETE FROM tasks WHERE id=?").run(id);
+    })();
+    authority.audit(actorId, authority.principal(actorId)?.owner_id ?? null, "task.delete", id);
+    return { ok: true };
+  }
+
+  return { createTask, listTasks, getTask, updateTask, addChecklist, toggleChecklist, deleteTask };
+}
+export type Tasks = ReturnType<typeof createTasks>;
