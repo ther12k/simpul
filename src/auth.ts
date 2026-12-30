@@ -17,7 +17,8 @@ export type User = { id: string; name: string; role: Role; createdAt: number };
 
 export const ORIGIN = process.env.SIMPUL_ORIGIN ?? "http://localhost:3000";
 const RP_ID = new URL(ORIGIN).hostname;
-const INVITE_CODE = process.env.SIMPUL_INVITE_CODE;
+// Read lazily: tests set env after module import; deploys set it before start.
+const inviteCode = () => process.env.SIMPUL_INVITE_CODE;
 const SESSION_MAX_AGE = Number(process.env.SIMPUL_SESSION_MAX_AGE_SECONDS ?? 7 * 24 * 3600);
 const SESSION_IDLE = Number(process.env.SIMPUL_SESSION_IDLE_SECONDS ?? 24 * 3600);
 
@@ -122,7 +123,10 @@ export function createAuth(db: Database) {
     } : null;
   };
 
-  return { passkeys, sessions, csrf, authRate, userCount, getUser, credentialById, inviteCode: INVITE_CODE };
+  return {
+    passkeys, sessions, csrf, authRate, userCount, getUser, credentialById,
+    get inviteCode() { return inviteCode(); },
+  };
 }
 
 export type Auth = ReturnType<typeof createAuth>;

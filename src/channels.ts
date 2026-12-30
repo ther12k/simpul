@@ -1,0 +1,308 @@
+import type { Database } from "bun:sqlite";
+
+/** Slice 1a: channels/workgroups/DMs, members, messages, threads,
+ * mentions, FTS5 search, last_read cursors, idempotency.
+ * Deny-default: every read/write requires channel membership. */
+
+export type ChannelKind = "channel" | "workgroup" | "dm";
+export type MemberRole = "owner" | "admin" | "member";
+
+export type Channel = {
+  id: string; kind: ChannelKind; name: string | null; topic: string | null;
+  createdBy: string; createdAt: number; myRole: MemberRole; unread: number;
+};
+export type Message = {
+  id: number; channelId: string; authorId: string; authorName: string;
+  parentId: number | null; body: string; mentions: string[]; createdAt: number;
+};
+
+export function migrateChannels(db: Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS channels (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL CHECK (kind IN ('channel','workgroup','dm')),
+      name TEXT, topic TEXT,
+      dm_key TEXT UNIQUE,
+      created_by TEXT NOT NULL REFERENCES users(id),
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS channel_members (
+      channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      role TEXT NOT NULL CHECK (role IN ('owner','admin','member')),
+      joined_at INTEGER NOT NULL,
+      last_read_message_id INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (channel_id, user_id)
+    );
+    CREATE TABLE IF NOT EXISTS messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+      author_id TEXT NOT NULL REFERENCES users(id),
+      parent_id INTEGER REFERENCES messages(id),
+      body TEXT NOT NULL,
+      idempotency_key TEXT,
+      created_at INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS messages_idempotency
+      ON messages(author_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS messages_channel ON messages(channel_id, id);
+    CREATE INDEX IF NOT EXISTS messages_parent ON messages(parent_id, id);
+    CREATE TABLE IF NOT EXISTS message_mentions (
+      message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      PRIMARY KEY (message_id, user_id)
+    );
+    CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+      body, content='messages', content_rowid='id'
+    );
+    CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages BEGIN
+      INSERT INTO messages_fts(rowid, body) VALUES (new.id, new.body);
+    END;
+    CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages BEGIN
+      INSERT INTO messages_fts(messages_fts, rowid, body) VALUES ('delete', old.id, old.body);
+    END;
+    CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE OF body ON messages BEGIN
+      INSERT INTO messages_fts(messages_fts, rowid, body) VALUES ('delete', old.id, old.body);
+      INSERT INTO messages_fts(rowid, body) VALUES (new.id, new.body);
+    END;
+  `);
+}
+
+const channelRow = (r: any): Channel => ({
+  id: r.id, kind: r.kind, name: r.name, topic: r.topic,
+  createdBy: r.created_by, createdAt: r.created_at, myRole: r.my_role, unread: r.unread ?? 0,
+});
+
+export function createChannels(db: Database) {
+  migrateChannels(db);
+
+  const membership = (channelId: string, userId: string) =>
+    db.query("SELECT role, last_read_message_id FROM channel_members WHERE channel_id = ? AND user_id = ?")
+      .get(channelId, userId) as { role: MemberRole; last_read_message_id: number } | null;
+
+  const channelExists = (channelId: string) =>
+    db.query("SELECT id, kind FROM channels WHERE id = ?").get(channelId) as
+      { id: string; kind: ChannelKind } | null;
+
+  const getChannel = (channelId: string, userId: string): Channel | null => {
+    const row = db.query(`
+      SELECT c.*, m.role AS my_role,
+        (SELECT COUNT(*) FROM messages msg WHERE msg.channel_id = c.id
+           AND msg.id > m.last_read_message_id AND msg.author_id != ?) AS unread
+      FROM channels c JOIN channel_members m ON m.channel_id = c.id AND m.user_id = ?
+      WHERE c.id = ?`).get(userId, userId, channelId) as any;
+    return row ? channelRow(row) : null;
+  };
+
+  const listChannels = (userId: string): Channel[] =>
+    (db.query(`
+      SELECT c.*, m.role AS my_role,
+        (SELECT COUNT(*) FROM messages msg WHERE msg.channel_id = c.id
+           AND msg.id > m.last_read_message_id AND msg.author_id != ?) AS unread
+      FROM channels c JOIN channel_members m ON m.channel_id = c.id AND m.user_id = ?
+      ORDER BY c.created_at, c.id`).all(userId, userId) as any[]).map(channelRow);
+
+  const members = (channelId: string) =>
+    (db.query(`
+      SELECT u.id, u.name, m.role, m.joined_at FROM channel_members m
+      JOIN users u ON u.id = m.user_id WHERE m.channel_id = ? ORDER BY m.joined_at, u.name`)
+      .all(channelId) as any[]).map((r) => ({ id: r.id, name: r.name, role: r.role, joinedAt: r.joined_at }));
+
+  const userExists = (userId: string) =>
+    db.query("SELECT id FROM users WHERE id = ?").get(userId) !== null;
+
+  function createChannel(input: {
+    kind: ChannelKind; name?: string; topic?: string; creatorId: string; memberIds?: string[];
+  }): { channel: Channel; created: boolean } | { error: string; status: number } {
+    const memberIds = [...new Set(input.memberIds ?? [])].filter((id) => id !== input.creatorId);
+    for (const id of memberIds) {
+      if (!userExists(id)) return { error: `Unknown user ${id}`, status: 404 };
+    }
+    if (input.kind === "dm") {
+      if (memberIds.length !== 1) return { error: "DM requires exactly one other member", status: 422 };
+      const dmKey = [input.creatorId, memberIds[0]!].sort().join(":");
+      const existing = db.query("SELECT id FROM channels WHERE dm_key = ?").get(dmKey) as { id: string } | null;
+      if (existing) return { channel: getChannel(existing.id, input.creatorId)!, created: false };
+      const id = crypto.randomUUID();
+      db.transaction(() => {
+        db.query("INSERT INTO channels (id,kind,name,topic,dm_key,created_by,created_at) VALUES (?,?,?,?,?,?,?)")
+          .run(id, "dm", null, null, dmKey, input.creatorId, Date.now());
+        for (const uid of [input.creatorId, memberIds[0]!]) {
+          db.query("INSERT INTO channel_members VALUES (?,?,?,?,0)")
+            .run(id, uid, uid === input.creatorId ? "owner" : "member", Date.now());
+        }
+      })();
+      return { channel: getChannel(id, input.creatorId)!, created: true };
+    }
+    if (!input.name?.trim()) return { error: "name required for channel/workgroup", status: 422 };
+    const id = crypto.randomUUID();
+    db.transaction(() => {
+      db.query("INSERT INTO channels (id,kind,name,topic,dm_key,created_by,created_at) VALUES (?,?,?,?,NULL,?,?)")
+        .run(id, input.kind, input.name!.trim(), input.topic ?? null, input.creatorId, Date.now());
+      db.query("INSERT INTO channel_members VALUES (?,?,?,?,0)").run(id, input.creatorId, "owner", Date.now());
+      for (const uid of memberIds) {
+        db.query("INSERT INTO channel_members VALUES (?,?,?,?,0)").run(id, uid, "member", Date.now());
+      }
+    })();
+    return { channel: getChannel(id, input.creatorId)!, created: true };
+  }
+
+  function addMember(channelId: string, inviterId: string, userId: string, role: MemberRole) {
+    const channel = channelExists(channelId);
+    if (!channel) return { error: "Channel not found", status: 404 };
+    const mine = membership(channelId, inviterId);
+    if (!mine) return { error: "Not a member", status: 403 };
+    if (channel.kind === "dm") return { error: "Cannot add members to a DM", status: 422 };
+    if (mine.role !== "owner" && mine.role !== "admin") {
+      return { error: "Only owner/admin can invite", status: 403 };
+    }
+    if (!userExists(userId)) return { error: "User not found", status: 404 };
+    if (membership(channelId, userId)) return { error: "Already a member", status: 409 };
+    db.query("INSERT INTO channel_members VALUES (?,?,?,?,0)").run(channelId, userId, role, Date.now());
+    return { member: members(channelId).find((m) => m.id === userId)! };
+  }
+
+  const messageRow = (r: any): Message => ({
+    id: r.id, channelId: r.channel_id, authorId: r.author_id, authorName: r.author_name,
+    parentId: r.parent_id, body: r.body, createdAt: r.created_at,
+    mentions: (db.query("SELECT user_id FROM message_mentions WHERE message_id = ?")
+      .all(r.id) as { user_id: string }[]).map((m) => m.user_id),
+  });
+
+  const getMessage = (id: number): Message | null => {
+    const row = db.query(`SELECT msg.*, u.name AS author_name FROM messages msg
+      JOIN users u ON u.id = msg.author_id WHERE msg.id = ?`).get(id) as any;
+    return row ? messageRow(row) : null;
+  };
+
+  /** Parse @mentions: token matches a member's name (spaces removed,
+   * case-insensitive) or user id. Non-members are never mentioned. */
+  function parseMentions(channelId: string, body: string, explicit: string[] = []): string[] {
+    const chanMembers = members(channelId);
+    const found = new Set<string>();
+    for (const token of body.matchAll(/@([A-Za-z0-9_.-]+)/g)) {
+      const t = token[1]!.toLowerCase();
+      const hit = chanMembers.find(
+        (m) => m.name.toLowerCase().replace(/\s+/g, "") === t || m.id.toLowerCase() === t,
+      );
+      if (hit) found.add(hit.id);
+    }
+    for (const id of explicit) {
+      if (chanMembers.some((m) => m.id === id)) found.add(id);
+    }
+    return [...found];
+  }
+
+  function postMessage(input: {
+    channelId: string; authorId: string; body: string;
+    parentId?: number; idempotencyKey?: string; mentionUserIds?: string[];
+  }): { message: Message; replayed: boolean } | { error: string; status: number } {
+    if (!channelExists(input.channelId)) return { error: "Channel not found", status: 404 };
+    if (!membership(input.channelId, input.authorId)) return { error: "Not a member", status: 403 };
+
+    if (input.idempotencyKey) {
+      const prior = db.query("SELECT * FROM messages WHERE author_id = ? AND idempotency_key = ?")
+        .get(input.authorId, input.idempotencyKey) as any;
+      if (prior) {
+        if (prior.channel_id !== input.channelId || prior.body !== input.body ||
+            (prior.parent_id ?? undefined) !== input.parentId) {
+          return { error: "Idempotency key reused with different payload", status: 409 };
+        }
+        return { message: getMessage(prior.id)!, replayed: true };
+      }
+    }
+    if (input.parentId !== undefined) {
+      const parent = db.query("SELECT channel_id FROM messages WHERE id = ?")
+        .get(input.parentId) as { channel_id: string } | null;
+      if (!parent || parent.channel_id !== input.channelId) {
+        return { error: "Parent message not in this channel", status: 422 };
+      }
+    }
+    const mentions = parseMentions(input.channelId, input.body, input.mentionUserIds);
+    let id = 0;
+    db.transaction(() => {
+      const row = db.query(`INSERT INTO messages
+        (channel_id, author_id, parent_id, body, idempotency_key, created_at)
+        VALUES (?,?,?,?,?,?) RETURNING id`)
+        .get(input.channelId, input.authorId, input.parentId ?? null, input.body,
+          input.idempotencyKey ?? null, Date.now()) as { id: number };
+      id = row.id;
+      for (const uid of mentions) {
+        db.query("INSERT OR IGNORE INTO message_mentions VALUES (?,?)").run(id, uid);
+      }
+    })();
+    return { message: getMessage(id)!, replayed: false };
+  }
+
+  function listMessages(channelId: string, userId: string, opts: { after?: number; limit?: number } = {}) {
+    if (!channelExists(channelId)) return { error: "Channel not found", status: 404 };
+    if (!membership(channelId, userId)) return { error: "Not a member", status: 403 };
+    const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
+    const rows = db.query(`SELECT msg.*, u.name AS author_name FROM messages msg
+      JOIN users u ON u.id = msg.author_id
+      WHERE msg.channel_id = ? AND msg.id > ? ORDER BY msg.id ASC LIMIT ?`)
+      .all(channelId, opts.after ?? 0, limit) as any[];
+    return { messages: rows.map(messageRow) };
+  }
+
+  function thread(channelId: string, userId: string, parentId: number) {
+    if (!channelExists(channelId)) return { error: "Channel not found", status: 404 };
+    if (!membership(channelId, userId)) return { error: "Not a member", status: 403 };
+    const parent = getMessage(parentId);
+    if (!parent || parent.channelId !== channelId) return { error: "Message not in this channel", status: 404 };
+    const rows = db.query(`SELECT msg.*, u.name AS author_name FROM messages msg
+      JOIN users u ON u.id = msg.author_id
+      WHERE msg.parent_id = ? ORDER BY msg.id ASC`).all(parentId) as any[];
+    return { parent, replies: rows.map(messageRow) };
+  }
+
+  function markRead(channelId: string, userId: string, messageId?: number) {
+    if (!channelExists(channelId)) return { error: "Channel not found", status: 404 };
+    const mine = membership(channelId, userId);
+    if (!mine) return { error: "Not a member", status: 403 };
+    let target = messageId;
+    if (target === undefined) {
+      const row = db.query("SELECT COALESCE(MAX(id),0) AS id FROM messages WHERE channel_id = ?")
+        .get(channelId) as { id: number };
+      target = row.id;
+    } else {
+      const msg = db.query("SELECT id FROM messages WHERE id = ? AND channel_id = ?")
+        .get(target, channelId);
+      if (!msg) return { error: "Message not in this channel", status: 422 };
+    }
+    const next = Math.max(mine.last_read_message_id, target);
+    db.query("UPDATE channel_members SET last_read_message_id = ? WHERE channel_id = ? AND user_id = ?")
+      .run(next, channelId, userId);
+    return { lastReadMessageId: next, unread: getChannel(channelId, userId)!.unread };
+  }
+
+  function search(userId: string, query: string, channelId?: string) {
+    if (channelId) {
+      if (!channelExists(channelId)) return { error: "Channel not found", status: 404 };
+      if (!membership(channelId, userId)) return { error: "Not a member", status: 403 };
+    }
+    // Quote every token: user input can never inject FTS5 operators.
+    const tokens = query.split(/\s+/).map((t) => t.replace(/"/g, "")).filter(Boolean);
+    if (tokens.length === 0) return { messages: [] as Message[] };
+    const match = tokens.map((t) => `"${t}"*`).join(" ");
+    const rows = db.query(`SELECT msg.*, u.name AS author_name FROM messages_fts f
+      JOIN messages msg ON msg.id = f.rowid
+      JOIN users u ON u.id = msg.author_id
+      JOIN channel_members m ON m.channel_id = msg.channel_id AND m.user_id = ?
+      WHERE messages_fts MATCH ? ${channelId ? "AND msg.channel_id = ?" : ""}
+      ORDER BY msg.id DESC LIMIT 50`)
+      .all(...(channelId ? [userId, match, channelId] : [userId, match])) as any[];
+    return { messages: rows.map(messageRow) };
+  }
+
+  const listUsers = () =>
+    (db.query("SELECT id, name, role FROM users ORDER BY name").all() as any[])
+      .map((r) => ({ id: r.id, name: r.name, role: r.role }));
+
+  return {
+    membership, channelExists, getChannel, listChannels, members,
+    createChannel, addMember, postMessage, listMessages, thread, markRead, search, listUsers,
+  };
+}
+
+export type Channels = ReturnType<typeof createChannels>;

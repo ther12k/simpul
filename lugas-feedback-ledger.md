@@ -14,3 +14,5 @@ Rule: real issues only, free to report, Dot triages first. Workarounds marked he
 | 2026-12-31 | 0b | Session/passkey/challenge stores are app-owned interfaces (by design); SQLite implementations with consume/touch/take were straightforward. `ctx.session` typed through guard. | positive | SQLite stores in src/auth.ts | - |
 
 Positive: passkey register/login/logout/expiry/CSRF all worked first try with virtual authenticator; SSE `sse()` + Last-Event-ID pattern, `form()` upload, routeTree typed echo, and Bun.build React client all worked first try. Smoke 5/5.
+
+| 2026-12-31 | 1a | Query/params zod schemas (`z.coerce`) worked first try for search/list/thread routes; typed client routeTree hand-list grows per route (existing #524). FTS5/mentions/idempotency app-owned SQLite, no Lugas gap. | positive/low | Hand descriptor in src/client/api.ts | existing ther12k/lugas#524 |

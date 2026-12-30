@@ -2,6 +2,7 @@ import { defineApp, form, json, problem, route, sse } from "lugas";
 import { z } from "zod";
 import { journalMode, openDb, recordSmoke } from "./db";
 import { createAuth, ORIGIN, type Role } from "./auth";
+import { createChannels } from "./channels";
 
 export const LUGAS_PIN = "83a95775aa4c28bc12afee60fa396ed34f1830e8";
 
@@ -43,8 +44,30 @@ const loginVerifyBody = z.object({
   }),
 });
 
+const createChannelBody = z.object({
+  kind: z.enum(["channel", "workgroup", "dm"]),
+  name: z.string().trim().min(1).max(80).optional(),
+  topic: z.string().max(280).optional(),
+  memberIds: z.array(z.string().min(1)).max(200).optional(),
+});
+const addMemberBody = z.object({
+  userId: z.string().min(1),
+  role: z.enum(["admin", "member"]).optional(),
+});
+const postMessageBody = z.object({
+  body: z.string().trim().min(1).max(8000),
+  parentId: z.number().int().positive().optional(),
+  idempotencyKey: z.string().min(1).max(200).optional(),
+  mentionUserIds: z.array(z.string().min(1)).max(50).optional(),
+});
+const readBody = z.object({ messageId: z.number().int().positive().optional() });
+const channelParams = z.object({ id: z.string().min(1) });
+
 export function createApp(db = openDb()) {
   const auth = createAuth(db);
+  const channels = createChannels(db);
+  const fail = (r: { error?: string; status?: number }) =>
+    problem(r.status!, { title: r.error!, status: r.status! });
   const { passkeys, sessions, csrf, authRate } = auth;
   return defineApp({
   routes: {
@@ -202,6 +225,121 @@ export function createApp(db = openDb()) {
           const user = auth.getUser(ctx.session!.data.userId);
           if (!user) return problem(401, { title: "Unauthorized", status: 401 });
           return json(200, { user });
+        },
+      }),
+    },
+    "/api/users": {
+      GET: route({
+        before: [sessions.guard()],
+        handler: () => json(200, { users: channels.listUsers() }),
+      }),
+    },
+    "/api/channels": {
+      GET: route({
+        before: [sessions.guard()],
+        handler: (ctx) => json(200, { channels: channels.listChannels(ctx.session!.data.userId) }),
+      }),
+      POST: route({
+        before: [csrf, sessions.guard()],
+        body: createChannelBody,
+        handler: (ctx) => {
+          const body = ctx.body as z.infer<typeof createChannelBody>;
+          const result = channels.createChannel({ ...body, creatorId: ctx.session!.data.userId });
+          if ("error" in result) return fail(result);
+          return json(result.created ? 201 : 200, { channel: result.channel });
+        },
+      }),
+    },
+    "/api/channels/:id": {
+      GET: route({
+        before: [sessions.guard()],
+        params: channelParams,
+        handler: (ctx) => {
+          const userId = ctx.session!.data.userId;
+          if (!channels.channelExists(ctx.params.id)) return problem(404, { title: "Channel not found", status: 404 });
+          const channel = channels.getChannel(ctx.params.id, userId);
+          if (!channel) return problem(403, { title: "Not a member", status: 403 });
+          return json(200, { channel, members: channels.members(ctx.params.id) });
+        },
+      }),
+    },
+    "/api/channels/:id/members": {
+      POST: route({
+        before: [csrf, sessions.guard()],
+        params: channelParams,
+        body: addMemberBody,
+        handler: (ctx) => {
+          const body = ctx.body as z.infer<typeof addMemberBody>;
+          const result = channels.addMember(
+            ctx.params.id, ctx.session!.data.userId, body.userId, body.role ?? "member",
+          );
+          if ("error" in result) return fail(result);
+          return json(201, { member: result.member });
+        },
+      }),
+    },
+    "/api/channels/:id/messages": {
+      GET: route({
+        before: [sessions.guard()],
+        params: channelParams,
+        query: z.object({
+          after: z.coerce.number().int().min(0).optional(),
+          limit: z.coerce.number().int().min(1).max(200).optional(),
+        }),
+        handler: (ctx) => {
+          const result = channels.listMessages(ctx.params.id, ctx.session!.data.userId, ctx.query);
+          if ("error" in result) return fail(result);
+          return json(200, { messages: result.messages });
+        },
+      }),
+      POST: route({
+        before: [csrf, sessions.guard()],
+        params: channelParams,
+        body: postMessageBody,
+        handler: (ctx) => {
+          const body = ctx.body as z.infer<typeof postMessageBody>;
+          const headerKey = ctx.request.headers.get("idempotency-key") ?? undefined;
+          const result = channels.postMessage({
+            channelId: ctx.params.id, authorId: ctx.session!.data.userId, ...body,
+            idempotencyKey: body.idempotencyKey ?? headerKey,
+          });
+          if ("error" in result) return fail(result);
+          return json(result.replayed ? 200 : 201, { message: result.message, replayed: result.replayed });
+        },
+      }),
+    },
+    "/api/channels/:id/messages/:mid/thread": {
+      GET: route({
+        before: [sessions.guard()],
+        params: z.object({ id: z.string().min(1), mid: z.coerce.number().int().positive() }),
+        handler: (ctx) => {
+          const result = channels.thread(ctx.params.id, ctx.session!.data.userId, ctx.params.mid);
+          if ("error" in result) return fail(result);
+          return json(200, { parent: result.parent, replies: result.replies });
+        },
+      }),
+    },
+    "/api/channels/:id/read": {
+      POST: route({
+        before: [csrf, sessions.guard()],
+        params: channelParams,
+        body: readBody,
+        handler: (ctx) => {
+          const body = ctx.body as z.infer<typeof readBody>;
+          const result = channels.markRead(ctx.params.id, ctx.session!.data.userId, body.messageId);
+          if ("error" in result) return fail(result);
+          return json(200, result);
+        },
+      }),
+    },
+    "/api/search": {
+      GET: route({
+        before: [sessions.guard()],
+        query: z.object({ q: z.string().min(1).max(200), channelId: z.string().min(1).optional() }),
+        handler: (ctx) => {
+          const result = channels.search(ctx.session!.data.userId, ctx.query.q, ctx.query.channelId);
+          if ("error" in result) return fail(result);
+          return json(200, { messages: result.messages });
         },
       }),
     },
