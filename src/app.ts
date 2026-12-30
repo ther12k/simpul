@@ -8,6 +8,7 @@ import { createBot, type BotOpts } from "./bot";
 import { createAuthority } from "./authority";
 import { createTasks } from "./tasks";
 import { createDocs, MAX_DOC_BYTES } from "./docs";
+import { createAttach, type AttachOpts } from "./attach";
 
 export const LUGAS_PIN = "83a95775aa4c28bc12afee60fa396ed34f1830e8";
 
@@ -83,14 +84,16 @@ const taskPatchBody = z.object({
   status: z.enum(["open", "doing", "done", "cancelled"]).optional(),
 });
 
-export function createApp(db = openDb(), botOpts: BotOpts = {}) {
+export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: AttachOpts = {}) {
   const auth = createAuth(db);
   const hub = createEventHub(db);
   const channels = createChannels(db, hub);
   const authority = createAuthority(db);
   const tasks = createTasks(db, authority);
   const docs = createDocs(db, hub, authority);
-  const bot = createBot(db, channels, { ...botOpts, authority, tasks, docs });
+  const attach = createAttach(db, channels, authority, attachOpts);
+  const bot = createBot(db, channels, { ...botOpts, authority, tasks, docs,
+    adapterFor: botOpts.adapter ? undefined : (ownerId) => attach.adapterFor(ownerId) });
   /** Execute an approved Tier3 action with its stored exact args only. */
   const executeApproved = (action: string, args: Record<string, unknown>) => {
     if (action === "channel.delete") {
@@ -102,6 +105,20 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}) {
       const r = tasks.deleteTask(String(args.actorId ?? ""), String(args.taskId ?? ""));
       if ("error" in r) throw new Error(r.error);
       return r;
+    }
+    if (action === "channel.create") { // companion suggestion, owner approved
+      const r = channels.createChannel({ kind: (args.kind as any) ?? "channel",
+        name: String(args.name ?? ""), topic: args.topic as string | undefined,
+        creatorId: String(args.approverId ?? args.suggestedBy ?? ""),
+        memberIds: (args.memberIds as string[] | undefined) ?? [] });
+      if ("error" in r) throw new Error(r.error);
+      return { channelId: r.channel.id };
+    }
+    if (action === "task.create") {
+      const r = tasks.createTask({ actorId: String(args.approverId ?? ""),
+        channelId: (args.channelId as string) ?? null, title: String(args.title ?? "") });
+      if ("error" in r) throw new Error(r.error);
+      return { taskId: r.task.id };
     }
     throw new Error(`No executor for ${action}`);
   };
@@ -431,7 +448,7 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}) {
         before: [csrf, sessions.guard()],
         params: channelParams,
         handler: (ctx) => {
-          const r = authority.approve(ctx.params.id, ctx.session!.data.userId, executeApproved);
+          const r = authority.approve(ctx.params.id, ctx.session!.data.userId, (a, args) => executeApproved(a, { ...args, approverId: ctx.session!.data.userId }));
           if ("error" in r) return problem(r.status!, { title: r.error, status: r.status! });
           return json(200, { approval: r.approval, result: r.result });
         },
@@ -602,6 +619,79 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}) {
           } });
         },
       }),
+    },
+
+    "/api/bot/config": {
+      GET: route({ before: [sessions.guard()],
+        handler: (ctx) => json(200, { config: attach.getConfig(ctx.session!.data.userId),
+          companions: attach.listCompanions(ctx.session!.data.userId) }) }),
+    },
+    "/api/bot/config/test": {
+      POST: route({ before: [csrf, sessions.guard()],
+        body: z.object({ baseUrl: z.string().url().max(500), model: z.string().min(1).max(200),
+          apiKey: z.string().min(1).max(500) }),
+        handler: async (ctx) => {
+          const r = await attach.testByok(ctx.session!.data.userId, ctx.body as any);
+          if ("error" in r) return fail(r);
+          return json(200, r);
+        } }),
+    },
+    "/api/bot/config/byok": {
+      POST: route({ before: [csrf, sessions.guard()],
+        body: z.object({ baseUrl: z.string().url().max(500), model: z.string().min(1).max(200),
+          apiKey: z.string().min(1).max(500), testId: z.string().min(1) }),
+        handler: (ctx) => {
+          const r = attach.saveByok(ctx.session!.data.userId, ctx.body as any);
+          if ("error" in r) return fail(r);
+          return json(200, r);
+        } }),
+    },
+    "/api/bot/config/luna": {
+      POST: route({ before: [csrf, sessions.guard()],
+        handler: (ctx) => json(200, attach.useLuna(ctx.session!.data.userId)) }),
+    },
+    "/api/bot/companions": {
+      POST: route({ before: [csrf, sessions.guard()],
+        body: z.object({ name: z.string().trim().min(1).max(80),
+          channelIds: z.array(z.string().min(1)).min(1).max(100),
+          scopes: z.array(z.enum(["read", "chat.write"])).optional() }),
+        handler: (ctx) => {
+          const r = attach.attachCompanion(ctx.session!.data.userId, ctx.body as any);
+          if ("error" in r) return fail(r);
+          return json(201, r); // token shown once
+        } }),
+    },
+    "/api/bot/companions/:id/revoke": {
+      POST: route({ before: [csrf, sessions.guard()], params: channelParams,
+        handler: (ctx) => {
+          const r = attach.revokeCompanion(ctx.session!.data.userId, ctx.params.id);
+          if ("error" in r) return fail(r);
+          return json(200, r);
+        } }),
+    },
+    "/api/companion/channels": {
+      GET: route({ handler: (ctx) => {
+        const c = attach.authenticateCompanion(ctx.request.headers.get("authorization"));
+        if (!c) return problem(401, { title: "Companion token required", status: 401 });
+        return json(200, { channels: channels.listChannels(c.id)
+          .filter((ch: any) => c.channelIds.includes(ch.id)) });
+      } }),
+    },
+    "/api/companion/action": {
+      POST: route({
+        body: z.object({ action: z.string().min(1).max(80),
+          args: z.record(z.string(), z.unknown()).optional() }),
+        handler: (ctx) => {
+          const c = attach.authenticateCompanion(ctx.request.headers.get("authorization"));
+          if (!c) return problem(401, { title: "Companion token required", status: 401 });
+          const body = ctx.body as { action: string; args?: Record<string, unknown> };
+          const r = attach.companionAction(c, body.action, body.args ?? {});
+          if (r.status === 201) { // companion mention may trigger internal bot
+            const msg = (r.body as any).message;
+            if (msg) for (const j of bot.enqueueForMessage(msg)) void bot.runJob(j.jobId);
+          }
+          return json(r.status as 200, r.body);
+        } }),
     },
     "/api/search": {
       GET: route({

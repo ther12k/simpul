@@ -87,12 +87,12 @@ export function createAuthority(db: Database, opts: { now?: () => number } = {})
     db.query("SELECT id,type,owner_id FROM principals WHERE id=?").get(id) as
       { id: string; type: PrincipalType; owner_id: string | null } | null;
 
-  function ensurePrincipal(id: string, type: PrincipalType, ownerId: string | null = null) {
+  function ensurePrincipal(id: string, type: PrincipalType, ownerId: string | null = null, scopes?: string[]) {
     db.query("INSERT OR IGNORE INTO principals VALUES (?,?,?,?)").run(id, type, ownerId, now());
     const p = principal(id)!;
     // Seed default scopes once (explicit rows can narrow later by deleting).
     const count = (db.query("SELECT COUNT(*) c FROM principal_scopes WHERE principal_id=?").get(id) as any).c;
-    if (count === 0) for (const s of DEFAULT_SCOPES[p.type])
+    if (count === 0) for (const s of scopes ?? DEFAULT_SCOPES[p.type])
       db.query("INSERT OR IGNORE INTO principal_scopes VALUES (?,?)").run(id, s);
     return p;
   }
@@ -145,9 +145,10 @@ export function createAuthority(db: Database, opts: { now?: () => number } = {})
   const APPROVAL_TTL_MS = 15 * 60_000;
   function requestApproval(input: {
     action: string; args: Record<string, unknown>; requestedBy: string;
-    approverId: string; channelId?: string | null;
+    approverId: string; channelId?: string | null; suggested?: boolean;
   }) {
-    if (tierOf(input.action) !== 3) throw new Error("Only Tier3 actions need approval");
+    if (tierOf(input.action) === null) throw new Error(`Unknown action ${input.action}`);
+    if (!input.suggested && tierOf(input.action) !== 3) throw new Error("Only Tier3 actions need approval");
     const id = crypto.randomUUID();
     const argsJson = canonical(input.args);
     db.query(`INSERT INTO approval_requests

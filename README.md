@@ -38,3 +38,12 @@ restart, re-register as member, then promote:
 `UPDATE users SET role='admin' WHERE id='<new-id>';` — or, if the sole
 admin is lost and no data must be kept, delete the `users` row too and
 bootstrap again. No email/password recovery by design in phase 1.
+
+## Attach your bot (slice 5)
+- Internal bot: Luna CCS default, or BYOK OpenAI-compatible endpoint+key
+  (`POST /api/bot/config/test` then `/byok`; test-before-save, SSRF guard).
+  Keys AES-256-GCM encrypted; set `SIMPUL_MASTER_KEY` (base64/hex 32 bytes)
+  in server env only. `SIMPUL_BYOK_ALLOWLIST=host` allows a local endpoint.
+- External companion: `POST /api/bot/companions` (token shown once), then
+  `Authorization: Bearer <token>` on `/api/companion/action`. Read/post
+  allowed channels only; internal actions 403; `suggest.*` needs owner approval.
