@@ -83,10 +83,28 @@ input,select,textarea{background:var(--panel);color:var(--text);border:1px solid
  .bottomnav button{flex:1;border:0;background:transparent;border-radius:0;font-size:13px}
  .bottomnav button.active{font-weight:700;text-decoration:underline}
 }
+
+.seg{display:flex;background:var(--panel2);border:1px solid var(--line);border-radius:999px;padding:2px;gap:2px}
+.seg button{border:0;background:transparent;padding:4px 10px;border-radius:999px;font-size:12px;color:var(--muted)}
+.seg button.active{background:var(--accent);color:var(--on-accent);font-weight:700}
+body{font-size:15px;line-height:1.45;-webkit-font-smoothing:antialiased}
+.brand h1{letter-spacing:-.02em}.head h2{letter-spacing:-.01em}
+.chan{padding:10px 12px;border-radius:10px}.chan.active{box-shadow:inset 2px 0 0 var(--accent)}
+.msg .body{border-radius:14px;padding:10px 14px}.msg.mine .body{border-bottom-right-radius:4px}.msg:not(.mine) .body{border-bottom-left-radius:4px}
+.card{border-radius:14px;box-shadow:0 1px 3px rgba(0,0,0,.18)}
+.card[role=alert]{border-color:var(--accent)}
+.composer textarea{border-radius:12px;padding:11px 13px}
+button{border-radius:10px}button:hover{background:var(--line)}
+button.primary:hover{opacity:.88;background:var(--accent)}
+.stage .view{background:var(--bg)}
+.task{padding:8px 2px}.badge{font-variant-numeric:tabular-nums}
+@media(max-width:760px){.msgs{padding:12px}.card{margin:8px 12px}.head{padding:12px 14px}.composer{padding:10px}}
 `;
 
 function App() {
-  const [theme, setTheme] = useState(localStorage.getItem("simpul-theme") ?? "dark");
+  const [theme, setTheme] = useState<"dark"|"light"|"system">((new URLSearchParams(location.search).get("theme") as any) ?? (localStorage.getItem("simpul-theme") as any) ?? "system");
+  const [systemDark, setSystemDark] = useState(matchMedia("(prefers-color-scheme: dark)").matches);
+  const resolved = theme === "system" ? (systemDark ? "dark" : "light") : theme;
   const [user, setUser] = useState<User | null>(DEMO ? { id: "u1", name: "Rizky", role: "admin" } : null);
   const [bootstrap, setBootstrap] = useState(false);
   const [name, setName] = useState(""); const [inviteCode, setInviteCode] = useState("");
@@ -110,7 +128,8 @@ function App() {
   const activeRef = useRef<string | null>(activeId); activeRef.current = activeId;
   const active = channels.find((c) => c.id === activeId) ?? null;
 
-  useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem("simpul-theme", theme); }, [theme]);
+  useEffect(() => { document.documentElement.dataset.theme = resolved; localStorage.setItem("simpul-theme", theme); }, [theme, resolved]);
+  useEffect(() => { const mq = matchMedia("(prefers-color-scheme: dark)"); const fn = (e: MediaQueryListEvent) => setSystemDark(e.matches); mq.addEventListener("change", fn); return () => mq.removeEventListener("change", fn); }, []);
 
   const refreshChannels = useCallback(async () => {
     if (DEMO) return;
@@ -287,6 +306,12 @@ function App() {
     await refreshChannels(); openChannel(data.channel.id);
   };
 
+  const themeSwitcher = (
+    <div className="seg" role="group" aria-label="Theme">
+      {(["dark", "light", "system"] as const).map((m) => (
+        <button key={m} className={theme === m ? "active" : ""} aria-pressed={theme === m}
+          onClick={() => setTheme(m)}>{m === "dark" ? "Dark" : m === "light" ? "Light" : "Auto"}</button>))}
+    </div>);
   if (!user) return (<><style>{css}</style><main className="auth">
     <h1>Simpul</h1><p>Team chat + workgroups + personal AI bot.</p>
     <p>{bootstrap ? "First user becomes admin. Register your passkey:" : "Login with passkey, or register with invite code:"}</p>
@@ -294,7 +319,7 @@ function App() {
     {!bootstrap && <input placeholder="Invite code (register only)" value={inviteCode} onChange={(e) => setInviteCode(e.target.value)} />}
     <button className="primary" onClick={register}>Register passkey</button>
     <button onClick={login}>Login with passkey</button>
-    <button onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? "Light" : "Dark"} theme</button>
+    {themeSwitcher}
     {error && <p style={{ color: "#e11" }}>{error}</p>}
   </main></>);
 
@@ -321,7 +346,7 @@ function App() {
     <div className={`layout ${threadRoot || stageDoc ? "with-thread" : ""}`}>
       <aside className={`side ${mobileView !== "chat" ? "mobile-open" : ""}`}>
         <div className="brand"><h1>Simpul</h1>
-          <button onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? "☀" : "☾"}</button></div>
+          {themeSwitcher}</div>
         <div className="list">
           {mobileView === "people" ? (<><div className="group">People — tap for DM</div>
             {users.filter((u) => u.id !== user.id).map((u) => (
@@ -429,7 +454,7 @@ function App() {
       <button className={mobileView === "chats" ? "active" : ""} onClick={() => setMobileView("chats")}>Chats{channels.reduce((a, c) => a + c.unread, 0) > 0 ? ` (${channels.reduce((a, c) => a + c.unread, 0)})` : ""}</button>
       <button className={mobileView === "chat" ? "active" : ""} onClick={() => setMobileView("chat")}>Chat</button>
       <button className={mobileView === "people" ? "active" : ""} onClick={() => setMobileView("people")}>People</button>
-      <button onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? "Light" : "Dark"}</button>
+      <button onClick={() => setTheme(resolved === "dark" ? "light" : "dark")}>{resolved === "dark" ? "Light" : "Dark"}</button>
     </nav>
   </>);
 }
