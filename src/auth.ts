@@ -1,0 +1,128 @@
+import type { Database } from "bun:sqlite";
+import {
+  createPasskeyManager,
+  createSessionManager,
+  csrfGuard,
+  createMemoryRateLimitStore,
+  rateLimit,
+  type ChallengeStore,
+  type PasskeyCredential,
+  type SessionRecord,
+  type SessionStore,
+} from "lugas";
+
+export type Role = "admin" | "member";
+export type SessionData = { userId: string };
+export type User = { id: string; name: string; role: Role; createdAt: number };
+
+export const ORIGIN = process.env.SIMPUL_ORIGIN ?? "http://localhost:3000";
+const RP_ID = new URL(ORIGIN).hostname;
+const INVITE_CODE = process.env.SIMPUL_INVITE_CODE;
+const SESSION_MAX_AGE = Number(process.env.SIMPUL_SESSION_MAX_AGE_SECONDS ?? 7 * 24 * 3600);
+const SESSION_IDLE = Number(process.env.SIMPUL_SESSION_IDLE_SECONDS ?? 24 * 3600);
+
+export function migrateAuth(db: Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('admin','member')),
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS passkey_credentials (
+      credential_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      public_key TEXT NOT NULL, counter INTEGER NOT NULL,
+      transports TEXT, created_at INTEGER NOT NULL, last_used_at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS sessions (
+      key TEXT PRIMARY KEY, data TEXT NOT NULL,
+      created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS auth_challenges (
+      challenge TEXT PRIMARY KEY, expires_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS pending_registrations (
+      challenge TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL,
+      role TEXT NOT NULL, mode TEXT NOT NULL, expires_at INTEGER NOT NULL
+    );
+  `);
+}
+
+function sessionStore(db: Database): SessionStore<SessionData> {
+  const toRecord = (row: any): SessionRecord<SessionData> => ({
+    data: JSON.parse(row.data), createdAt: row.created_at,
+    expiresAt: row.expires_at, lastSeenAt: row.last_seen_at,
+  });
+  return {
+    get: (key) => {
+      const row = db.query("SELECT * FROM sessions WHERE key = ?").get(key) as any;
+      return row ? toRecord(row) : null;
+    },
+    set: (key, r) => {
+      db.query(`INSERT INTO sessions (key,data,created_at,expires_at,last_seen_at)
+        VALUES (?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET data=excluded.data,
+        created_at=excluded.created_at, expires_at=excluded.expires_at, last_seen_at=excluded.last_seen_at`)
+        .run(key, JSON.stringify(r.data), r.createdAt, r.expiresAt, r.lastSeenAt);
+    },
+    delete: (key) => { db.query("DELETE FROM sessions WHERE key = ?").run(key); },
+    consume: (key) => {
+      const row = db.query("DELETE FROM sessions WHERE key = ? RETURNING *").get(key) as any;
+      return row ? toRecord(row) : null;
+    },
+    touch: (key, lastSeenAt) => {
+      const res = db.query("UPDATE sessions SET last_seen_at = ? WHERE key = ?").run(lastSeenAt, key);
+      return res.changes > 0;
+    },
+  };
+}
+
+function challengeStore(db: Database): ChallengeStore {
+  return {
+    put: (challenge, expiresAt) => {
+      db.query("DELETE FROM auth_challenges WHERE expires_at < ?").run(Date.now());
+      db.query("INSERT OR REPLACE INTO auth_challenges VALUES (?,?)").run(challenge, expiresAt);
+    },
+    take: (challenge) => {
+      const row = db.query("DELETE FROM auth_challenges WHERE challenge = ? RETURNING expires_at")
+        .get(challenge) as { expires_at: number } | null;
+      return row !== null && Date.now() < row.expires_at;
+    },
+  };
+}
+
+export function createAuth(db: Database) {
+  migrateAuth(db);
+  const passkeys = createPasskeyManager({
+    rpId: RP_ID, rpName: "Simpul", origins: [ORIGIN],
+    challengeStore: challengeStore(db), requireUserVerification: true,
+  });
+  const sessions = createSessionManager<SessionData>({
+    store: sessionStore(db),
+    maxAgeSeconds: SESSION_MAX_AGE, idleTimeoutSeconds: SESSION_IDLE,
+    sameSite: "lax",
+    // __Host- Secure cookie on https; plain name for local http dev.
+    ...(ORIGIN.startsWith("https://") ? {} : { secure: false, cookieName: "simpul-session" }),
+  });
+  const csrf = csrfGuard({ trustedOrigins: [ORIGIN] });
+  const authRate = rateLimit({
+    limit: 60, windowMs: 60_000, store: createMemoryRateLimitStore(), keyPrefix: "auth:",
+  });
+
+  const userCount = () =>
+    (db.query("SELECT COUNT(*) AS n FROM users").get() as { n: number }).n;
+  const getUser = (id: string): User | null => {
+    const row = db.query("SELECT * FROM users WHERE id = ?").get(id) as any;
+    return row ? { id: row.id, name: row.name, role: row.role, createdAt: row.created_at } : null;
+  };
+  const credentialById = (id: string): (PasskeyCredential & { userId: string }) | null => {
+    const row = db.query("SELECT * FROM passkey_credentials WHERE credential_id = ?").get(id) as any;
+    return row ? {
+      credentialId: row.credential_id, publicKey: row.public_key, counter: row.counter,
+      transports: row.transports ? JSON.parse(row.transports) : undefined, userId: row.user_id,
+    } : null;
+  };
+
+  return { passkeys, sessions, csrf, authRate, userCount, getUser, credentialById, inviteCode: INVITE_CODE };
+}
+
+export type Auth = ReturnType<typeof createAuth>;

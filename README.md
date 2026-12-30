@@ -8,9 +8,9 @@ Scope: channels, workgroups, DMs, threads, mentions, tasks, events, document upl
 
 Built dogfooding [Lugas](https://github.com/ther12k/lugas) latest dev (Bun). Eden Treaty is the typed-client DX reference.
 
-Status: slice 0a bootstrap. See [PRD.md](PRD.md), issue #1.
+Status: slice 0b passkey auth (stacked on 0a). See [PRD.md](PRD.md), issue #2.
 
-## Run (slice 0a)
+## Run
 ```sh
 bun install
 bun run build:client
@@ -18,3 +18,23 @@ bun run dev        # http://localhost:3000
 bun run typecheck && bun test
 ```
 Lugas pinned git dependency `83a95775aa4c28bc12afee60fa396ed34f1830e8`; friction in [lugas-feedback-ledger.md](lugas-feedback-ledger.md). SQLite WAL at `data/simpul.db` (`SIMPUL_DB` override).
+
+## Auth (slice 0b)
+Passkey register/login (Lugas passkey + session + CSRF), SQLite-persistent
+users/credentials/sessions/challenges. First registered user = admin
+(bootstrap); after that registration needs `SIMPUL_INVITE_CODE` or an
+existing session (add another passkey). Session cookie httpOnly,
+SameSite=Lax, 7d absolute / 24h idle (`SIMPUL_SESSION_MAX_AGE_SECONDS`,
+`SIMPUL_SESSION_IDLE_SECONDS`); `__Host-session` Secure on https,
+`simpul-session` on local http. Set `SIMPUL_ORIGIN` to the exact public
+origin (passkey RP + CSRF trusted origin), e.g. `https://simpul.example`
+or `http://localhost:3000` for dev — port must match what the browser uses.
+
+Recovery: add a second passkey while logged in (recommended). If all
+passkeys are lost, the server operator with DB access can reset identity:
+stop the server, `sqlite3 data/simpul.db "DELETE FROM passkey_credentials
+WHERE user_id='<id>'; DELETE FROM sessions;"`, set `SIMPUL_INVITE_CODE`,
+restart, re-register as member, then promote:
+`UPDATE users SET role='admin' WHERE id='<new-id>';` — or, if the sole
+admin is lost and no data must be kept, delete the `users` row too and
+bootstrap again. No email/password recovery by design in phase 1.
