@@ -10,7 +10,7 @@ import type { Database } from "bun:sqlite";
 
 export type StreamEvent = {
   id: number;
-  type: "message.created" | "mention" | "channel.created" | "channel.member_added";
+  type: "message.created" | "mention" | "channel.created" | "channel.member_added" | "doc.presented" | "doc.uploaded";
   channelId: string | null;
   actorId: string;
   targetUserId: string | null;

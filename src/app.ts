@@ -7,6 +7,7 @@ import { createEventHub } from "./events";
 import { createBot, type BotOpts } from "./bot";
 import { createAuthority } from "./authority";
 import { createTasks } from "./tasks";
+import { createDocs, MAX_DOC_BYTES } from "./docs";
 
 export const LUGAS_PIN = "83a95775aa4c28bc12afee60fa396ed34f1830e8";
 
@@ -88,7 +89,8 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}) {
   const channels = createChannels(db, hub);
   const authority = createAuthority(db);
   const tasks = createTasks(db, authority);
-  const bot = createBot(db, channels, { ...botOpts, authority, tasks });
+  const docs = createDocs(db, hub, authority);
+  const bot = createBot(db, channels, { ...botOpts, authority, tasks, docs });
   /** Execute an approved Tier3 action with its stored exact args only. */
   const executeApproved = (action: string, args: Record<string, unknown>) => {
     if (action === "channel.delete") {
@@ -526,6 +528,78 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}) {
             ctx.params.itemId, (ctx.body as any).done);
           if ("error" in r) return fail(r);
           return json(200, { task: r.task });
+        },
+      }),
+    },
+
+    "/api/channels/:id/docs": {
+      GET: route({
+        before: [sessions.guard()],
+        params: channelParams,
+        handler: (ctx) => {
+          const r = docs.listDocs(ctx.params.id, ctx.session!.data.userId);
+          if ("error" in r) return fail(r);
+          return json(200, { docs: r.docs });
+        },
+      }),
+      POST: route({
+        before: [csrf, sessions.guard()],
+        params: channelParams,
+        budget: MAX_DOC_BYTES + 1024 * 1024,
+        body: form({ maxFiles: 1, maxFileSize: MAX_DOC_BYTES }),
+        handler: async (ctx) => {
+          const file = Object.values(ctx.body.files)[0];
+          if (!file) return problem(422, { title: "file required", status: 422 });
+          const r = await docs.upload({ channelId: ctx.params.id,
+            uploaderId: ctx.session!.data.userId, name: file.name,
+            declaredMime: file.type, bytes: new Uint8Array(await file.arrayBuffer()) });
+          if ("error" in r) return fail(r);
+          return json(201, { doc: r.doc, url: r.url });
+        },
+      }),
+    },
+    "/api/docs/:id": {
+      GET: route({
+        before: [sessions.guard()],
+        params: channelParams,
+        handler: (ctx) => {
+          const r = docs.getDoc(ctx.params.id, ctx.session!.data.userId);
+          if ("error" in r) return fail(r);
+          return json(200, { doc: r.doc });
+        },
+      }),
+    },
+    "/api/docs/:id/present": {
+      POST: route({
+        before: [csrf, sessions.guard()],
+        params: channelParams,
+        body: z.object({ scope: z.enum(["self", "channel"]).optional() }),
+        handler: (ctx) => {
+          const r = docs.present({ docId: ctx.params.id,
+            actorId: ctx.session!.data.userId,
+            scope: (ctx.body as any).scope ?? "self" });
+          if ("error" in r) return fail(r);
+          return json(200, r);
+        },
+      }),
+    },
+    "/files/:id": {
+      GET: route({
+        params: channelParams,
+        handler: async (ctx) => {
+          const url = new URL(ctx.request.url);
+          const r = await docs.serveSigned(ctx.params.id,
+            url.searchParams.get("u") ?? "",
+            Number(url.searchParams.get("exp") ?? NaN),
+            url.searchParams.get("sig") ?? "");
+          if ("error" in r) return fail(r);
+          return new Response(r.file, { headers: {
+            "content-type": r.doc.mime,
+            "content-disposition": `inline; filename="${r.doc.name.replace(/"/g, "")}"`,
+            "x-content-type-options": "nosniff",
+            "content-security-policy": "sandbox; default-src 'none'",
+            "cache-control": "private, no-store",
+          } });
         },
       }),
     },

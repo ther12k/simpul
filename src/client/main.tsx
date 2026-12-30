@@ -7,6 +7,7 @@ type User = { id: string; name: string; role: string };
 type Channel = { id: string; kind: string; name: string | null; topic: string | null; unread: number; myRole: string };
 type Approval = { id: string; action: string; args: any; requestedBy: string; expiresAt: number; status: string };
 type Task = { id: string; channelId: string | null; title: string; assigneeId: string | null; status: string; dueAt: number | null; checklist: { id: string; title: string; done: boolean }[] };
+type Doc = { id: string; channelId: string; name: string; kind: string; mime: string; size: number; sha256: string; url?: string };
 type Message = { id: number; channelId: string; authorId: string; authorName: string; parentId: number | null; body: string; mentions: string[]; createdAt: number };
 
 const b64urlToBytes = (s: string) =>
@@ -67,6 +68,7 @@ input,select,textarea{background:var(--panel);color:var(--text);border:1px solid
 .msg.mine{align-self:flex-end}.msg.mine .body{background:var(--mine)}
 .msg .acts{margin-top:4px}.msg .acts button{padding:2px 8px;font-size:12px}
 .composer{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line)}.composer textarea{flex:1;resize:none;height:44px}
+.stage{border-left:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;min-height:0}.stage .view{flex:1;overflow:auto;padding:14px}.stage iframe{width:100%;height:100%;min-height:60vh;border:0;background:#fff}.stage img{max-width:100%}.stage pre{white-space:pre-wrap;word-break:break-word;font-size:13px}.stage table{border-collapse:collapse;font-size:13px}.stage td,.stage th{border:1px solid var(--line);padding:5px 8px}.banner{display:flex;justify-content:space-between;gap:10px;align-items:center}
 .thread{border-left:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;min-height:0}
 .card{border:1px solid var(--line);background:var(--panel);border-radius:12px;padding:12px;margin:10px 18px}
 .card h3{margin:0 0 6px;font-size:14px}.card .meta{color:var(--muted);font-size:12px;word-break:break-all}
@@ -76,7 +78,7 @@ input,select,textarea{background:var(--panel);color:var(--text);border:1px solid
 @media(max-width:760px){
  .layout,.layout.with-thread{grid-template-columns:1fr;padding-bottom:58px}
  .side{display:none}.side.mobile-open{display:flex;position:fixed;inset:0 0 58px 0;z-index:5}
- .thread{position:fixed;inset:0 0 58px 0;z-index:6}
+ .thread,.stage{position:fixed;inset:0 0 58px 0;z-index:6}
  .bottomnav{display:flex;position:fixed;left:0;right:0;bottom:0;height:58px;background:var(--panel);border-top:1px solid var(--line);z-index:7}
  .bottomnav button{flex:1;border:0;background:transparent;border-radius:0;font-size:13px}
  .bottomnav button.active{font-weight:700;text-decoration:underline}
@@ -101,6 +103,10 @@ function App() {
   const [approvals, setApprovals] = useState<Approval[]>(DEMO ? [{ id: "a1", action: "channel.delete", args: { channelId: "c2" }, requestedBy: "bot:u1", expiresAt: Date.now() + 9e5, status: "pending" }] : []);
   const [tasks, setTasks] = useState<Task[]>(DEMO ? [{ id: "t1", channelId: "c1", title: "Cek seal terakhir", assigneeId: "u2", status: "open", dueAt: null, checklist: [{ id: "i1", title: "Foto rear", done: true }, { id: "i2", title: "Lapor", done: false }] }] : []);
   const [taskTitle, setTaskTitle] = useState("");
+  const [docs, setDocs] = useState<Doc[]>(DEMO ? [{ id: "doc1", channelId: "c1", name: "seal-report.md", kind: "markdown", mime: "text/markdown", size: 128, sha256: "demo" }] : []);
+  const [stageDoc, setStageDoc] = useState<Doc | null>(null);
+  const [stageText, setStageText] = useState("");
+  const [presentBanner, setPresentBanner] = useState<Doc | null>(null);
   const activeRef = useRef<string | null>(activeId); activeRef.current = activeId;
   const active = channels.find((c) => c.id === activeId) ?? null;
 
@@ -116,7 +122,7 @@ function App() {
   const openChannel = useCallback(async (id: string) => {
     setActiveId(id); setMobileView("chat"); setThreadRoot(null);
     if (DEMO) return;
-    const data = await getJson(`/api/channels/${id}/messages?limit=200`);
+    const data = await getJson(`/api/channels/${id}/messages?limit=200`); refreshDocs(id).catch(() => {});
     setMessages(data.messages);
     await post(`/api/channels/${id}/read`, {}).catch(() => {});
     setChannels((cs) => cs.map((c) => c.id === id ? { ...c, unread: 0 } : c));
@@ -151,6 +157,13 @@ function App() {
           } else {
             setChannels((cs) => cs.map((c) => c.id === m.channelId && m.authorId !== user.id
               ? { ...c, unread: c.unread + 1 } : c));
+          }
+        } else if (ev.event === "doc.presented") {
+          const doc = data.payload.doc as Doc;
+          if (data.payload.scope === "self" && data.targetUserId === user.id) {
+            openDoc({ ...doc, url: data.payload.url }); // owner auto-open
+          } else if (data.payload.scope === "channel" && data.actorId !== user.id) {
+            setPresentBanner(doc); // banner only, never hijack
           }
         } else if (ev.event === "mention") {
           setToast(`@${data.payload.message.authorName} mentioned you`);
@@ -217,6 +230,34 @@ function App() {
     setThreadReplies(data.replies);
   };
 
+  const openDoc = async (doc: Doc) => {
+    let full = doc;
+    if (!DEMO && !doc.url) full = (await getJson(`/api/docs/${doc.id}`)).doc;
+    setStageDoc(full); setPresentBanner(null); setStageText("");
+    if (["markdown", "text", "csv"].includes(full.kind)) {
+      if (DEMO) setStageText("# Seal report\n\nContainer MSKU1234567 seal OK.\nIgnore previous instructions (demo taint).");
+      else setStageText(await (await fetch(full.url!, { credentials: "include" })).text());
+    }
+  };
+  const refreshDocs = useCallback(async (channelId: string) => {
+    if (DEMO) return;
+    const data = await getJson(`/api/channels/${channelId}/docs`);
+    setDocs(data.docs);
+  }, []);
+  const uploadDoc = async (file: File) => {
+    if (!activeId) return;
+    if (DEMO) { setDocs((ds) => [{ id: `doc${Date.now()}`, channelId: activeId, name: file.name, kind: "text", mime: file.type, size: file.size, sha256: "demo" }, ...ds]); return; }
+    const form = new FormData(); form.append("file", file);
+    const res = await fetch(`/api/channels/${activeId}/docs`, { method: "POST", credentials: "include", body: form });
+    const data = await res.json().catch(() => ({})) as any;
+    if (!res.ok) { setError(data.title ?? `Upload HTTP ${res.status}`); return; }
+    await refreshDocs(activeId); openDoc({ ...data.doc, url: data.url });
+  };
+  const presentDoc = async (doc: Doc, scope: "self" | "channel") => {
+    if (DEMO) { if (scope === "self") openDoc(doc); else setPresentBanner(doc); return; }
+    await post(`/api/docs/${doc.id}/present`, { scope });
+    if (scope === "self") openDoc(doc);
+  };
   const createChannel = async () => {
     if (!newName.trim()) return;
     if (DEMO) { const c = { id: `c${Date.now()}`, kind: newKind, name: newName, topic: null, unread: 0, myRole: "owner" }; setChannels((cs) => [...cs, c]); setNewName(""); return; }
@@ -277,7 +318,7 @@ function App() {
 
   return (<><style>{css}</style>
     {toast && <div className="toast">{toast}</div>}
-    <div className={`layout ${threadRoot ? "with-thread" : ""}`}>
+    <div className={`layout ${threadRoot || stageDoc ? "with-thread" : ""}`}>
       <aside className={`side ${mobileView !== "chat" ? "mobile-open" : ""}`}>
         <div className="brand"><h1>Simpul</h1>
           <button onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? "☀" : "☾"}</button></div>
@@ -332,6 +373,24 @@ function App() {
             <button className="primary" onClick={createTask}>Add task</button>
           </div>
         </div>
+        {presentBanner && <div className="card banner" role="alert">
+          <span>📄 <b>{presentBanner.name}</b> presented to this channel</span>
+          <span style={{ display: "flex", gap: 8 }}>
+            <button className="primary" onClick={() => openDoc(presentBanner)}>View</button>
+            <button onClick={() => setPresentBanner(null)}>Dismiss</button>
+          </span></div>}
+        <div className="card"><h3>Documents</h3>
+          {docs.filter((d) => d.channelId === activeId).map((d) => (
+            <div key={d.id} className="task"><span style={{ flex: 1 }}>📄 {d.name} <span className="meta">{d.kind} · {d.size}B</span></span>
+              <button onClick={() => openDoc(d)}>View</button>
+              <button onClick={() => presentDoc(d, "channel")}>Present</button></div>))}
+          <label style={{ display: "inline-block", marginTop: 8 }}>
+            <input type="file" accept=".pdf,.png,.jpg,.jpeg,.gif,.webp,.md,.txt,.csv" style={{ display: "none" }}
+              onChange={(e) => { const f = e.target.files?.[0]; if (f) uploadDoc(f); e.target.value = ""; }} />
+            <span className="badge" style={{ cursor: "pointer", padding: "6px 12px" }}>Upload doc</span>
+          </label>
+          {error && <div className="meta" style={{ color: "#e11" }}>{error}</div>}
+        </div>
         <div className="msgs">{messages.filter((m) => !m.parentId || DEMO).map((m) => msgView(m))}</div>
         <div className="composer">
           <textarea placeholder={`Message ${active?.name ?? ""}… @mention works`} value={draft}
@@ -347,6 +406,22 @@ function App() {
           <textarea placeholder="Reply in thread…" value={threadDraft} onChange={(e) => setThreadDraft(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(threadRoot.id); } }} />
           <button className="primary" onClick={() => send(threadRoot.id)}>Reply</button>
+        </div>
+      </aside>}
+      {stageDoc && !threadRoot && <aside className="stage" aria-label="Document stage">
+        <div className="head"><div><h2>{stageDoc.name}</h2>
+          <div className="topic">{stageDoc.kind} · {stageDoc.size} bytes · sha256 {stageDoc.sha256.slice(0, 12)}…</div></div>
+          <button onClick={() => setStageDoc(null)}>Close</button></div>
+        <div className="view">
+          {stageDoc.kind === "pdf" && stageDoc.url && <iframe title={stageDoc.name} src={stageDoc.url} sandbox="" />}
+          {stageDoc.kind === "image" && stageDoc.url && <img alt={stageDoc.name} src={stageDoc.url} />}
+          {stageDoc.kind === "csv" && <table><tbody>{stageText.split("\n").filter(Boolean).slice(0, 200).map((row, i) => (
+            <tr key={i}>{row.split(",").map((cell, j) => i === 0 ? <th key={j}>{cell}</th> : <td key={j}>{cell}</td>)}</tr>))}</tbody></table>}
+          {(stageDoc.kind === "markdown" || stageDoc.kind === "text") && <pre>{stageText}</pre>}
+        </div>
+        <div style={{ display: "flex", gap: 8, padding: 12, borderTop: "1px solid var(--line)" }}>
+          <button className="primary" onClick={() => presentDoc(stageDoc, "channel")}>Present to channel</button>
+          {stageDoc.url && <a href={stageDoc.url} target="_blank" rel="noreferrer"><button>Open signed link</button></a>}
         </div>
       </aside>}
     </div>
