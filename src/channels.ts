@@ -15,7 +15,7 @@ export type Channel = {
 };
 export type Message = {
   id: number; channelId: string; authorId: string; authorName: string;
-  parentId: number | null; body: string; mentions: string[]; createdAt: number;
+  parentId: number | null; body: string; mentions: string[]; createdAt: number; deletedAt?: number;
 };
 
 export function migrateChannels(db: Database): void {
@@ -69,6 +69,8 @@ export function migrateChannels(db: Database): void {
     END;
   `);
   db.transaction(() => {
+    if (!db.query("SELECT 1 FROM pragma_table_info('messages') WHERE name='deleted_at'").get())
+      db.exec("ALTER TABLE messages ADD COLUMN deleted_at INTEGER");
     if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_reads'").get()) return;
     db.exec(`
       CREATE TABLE thread_reads (
@@ -166,7 +168,7 @@ export function createChannels(db: Database, hub?: EventHub) {
           SELECT COALESCE(msg.parent_id, 0) AS parent, COUNT(*) AS total
           FROM messages msg
           LEFT JOIN thread_reads t ON t.channel_id = c.id AND t.user_id = m.user_id AND t.parent_id = msg.parent_id
-          WHERE msg.channel_id = c.id AND msg.author_id != m.user_id
+          WHERE msg.channel_id = c.id AND msg.author_id != m.user_id AND msg.deleted_at IS NULL
             AND msg.id > CASE WHEN msg.parent_id IS NULL THEN m.last_read_message_id
                               ELSE COALESCE(t.last_read_message_id, 0) END
           GROUP BY msg.parent_id
@@ -250,6 +252,7 @@ export function createChannels(db: Database, hub?: EventHub) {
   const messageRow = (r: any): Message => ({
     id: r.id, channelId: r.channel_id, authorId: r.author_id, authorName: r.author_name,
     parentId: r.parent_id, body: r.body, createdAt: r.created_at,
+    ...(r.deleted_at === null ? {} : { deletedAt: r.deleted_at }),
     mentions: (db.query("SELECT user_id FROM message_mentions WHERE message_id = ?")
       .all(r.id) as { user_id: string }[]).map((m) => m.user_id),
   });
@@ -392,7 +395,8 @@ export function createChannels(db: Database, hub?: EventHub) {
     return { lastReadMessageId: next, parentId: message.parent_id, unread: getChannel(channelId, userId)!.unread };
   }).immediate;
 
-  function search(userId: string, query: string, channelId?: string) {
+  function search(userId: string, query: string, channelId?: string, allowed?: readonly string[]) {
+    if (allowed && !allowed.length) return { messages: [] as Message[] };
     if (channelId) {
       if (!channelExists(channelId)) return { error: "Channel not found", status: 404 };
       if (!membership(channelId, userId)) return { error: "Not a member", status: 403 };
@@ -405,9 +409,10 @@ export function createChannels(db: Database, hub?: EventHub) {
       JOIN messages msg ON msg.id = f.rowid
       JOIN users u ON u.id = msg.author_id
       JOIN channel_members m ON m.channel_id = msg.channel_id AND m.user_id = ?
-      WHERE messages_fts MATCH ? ${channelId ? "AND msg.channel_id = ?" : ""}
+      WHERE messages_fts MATCH ? AND msg.deleted_at IS NULL ${channelId ? "AND msg.channel_id = ?" : ""}
+      ${allowed ? "AND msg.channel_id IN (SELECT value FROM json_each(?))" : ""}
       ORDER BY msg.id DESC LIMIT 50`)
-      .all(...(channelId ? [userId, match, channelId] : [userId, match])) as any[];
+      .all(userId, match, ...(channelId ? [channelId] : []), ...(allowed ? [JSON.stringify(allowed)] : [])) as any[];
     return { messages: rows.map(messageRow) };
   }
 
@@ -423,6 +428,44 @@ export function createChannels(db: Database, hub?: EventHub) {
     return { ok: true, channelId };
   }
 
+  const updateChannel = db.transaction((channelId: string, actorId: string, patch: { name?: string; topic?: string | null }) => {
+    db.query("UPDATE channels SET name=COALESCE(?,name),topic=CASE WHEN ? THEN ? ELSE topic END WHERE id=?")
+      .run(patch.name ?? null, +(patch.topic !== undefined), patch.topic ?? null, channelId);
+    hub?.invalidate({ type: "channel.changed", channelId, actorId });
+    return { ok: true };
+  }).immediate;
+
+  const changeMember = db.transaction((channelId: string, actorId: string, userId: string, role?: "admin" | "member") => {
+    const mine = membership(channelId, actorId);
+    const target = membership(channelId, userId);
+    if (!target || /^(bot|ext):/.test(userId)) return { error: "Human member not found", status: 404 };
+    if (!mine || (mine.role !== "owner" && (mine.role !== "admin" || target.role !== "member" || role !== undefined)) ||
+        target.role === "owner" || userId === actorId) return { error: "Cannot change this member", status: 403 };
+    if (role) db.query("UPDATE channel_members SET role=? WHERE channel_id=? AND user_id=?").run(role, channelId, userId);
+    else db.query("DELETE FROM channel_members WHERE channel_id=? AND user_id=?").run(channelId, userId);
+    hub?.invalidate({ type: "channel.changed", actorId, channelId });
+    if (!role) hub?.invalidate({ type: "channel.changed", actorId, targetUserId: userId });
+    return { ok: true };
+  }).immediate;
+
+  const changeMessage = db.transaction((channelId: string, actorId: string, messageId: number, body?: string) => {
+    const message = getMessage(messageId);
+    if (!message || message.channelId !== channelId || message.deletedAt) return { error: "Message not found", status: 404 };
+    if (body !== undefined && message.authorId !== actorId) return { error: "Only the author can edit a message", status: 403 };
+    // Keep a redacted thread anchor and prevent historical SSE replay of the removed text.
+    db.query("UPDATE messages SET body=?,deleted_at=? WHERE id=?")
+      .run(body ?? "[deleted]", body === undefined ? Date.now() : null, messageId);
+    if (body === undefined) db.query("DELETE FROM message_mentions WHERE message_id=?").run(messageId);
+    const updated = getMessage(messageId)!;
+    if (hub) {
+      db.query(`UPDATE stream_events SET payload=json_set(payload,'$.message',json(?))
+        WHERE channel_id=? AND type IN ('message.created','mention') AND json_extract(payload,'$.message.id')=?`)
+        .run(JSON.stringify(updated), channelId, messageId);
+      hub.invalidate({ type: "messages.changed", channelId, actorId });
+    }
+    return { message: updated };
+  }).immediate;
+
   const isMember = (channelId: string, userId: string) => membership(channelId, userId) !== null;
   /** System membership for attached companions (owner-authorized). */
   function addMemberAsSystem(channelId: string, userId: string) {
@@ -434,7 +477,7 @@ export function createChannels(db: Database, hub?: EventHub) {
   return {
     membership, isMember, addMemberAsSystem, removeMemberAsSystem, channelExists, getChannel, listChannels, members,
     createChannel, addMember, postMessage, listMessages, thread, markRead, search, listUsers,
-    deleteChannel, getMessage,
+    deleteChannel, getMessage, updateChannel, changeMember, changeMessage,
     onMessagePosted: (handler: (message: Message) => void) => { onMessage = handler; },
   };
 }

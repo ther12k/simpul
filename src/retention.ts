@@ -19,7 +19,7 @@ export function drainFileDeletions(db: Database, dir = process.env.SIMPUL_FILES_
   }
 }
 
-function removeDocuments(db: Database, column: "channel_id" | "uploader_id", id: string) {
+function removeDocuments(db: Database, column: "channel_id" | "uploader_id" | "id", id: string) {
   if (!has(db, "documents")) return 0;
   const docs = db.query(`SELECT id,storage_path FROM documents WHERE ${column}=?`).all(id) as
     {id: string; storage_path: string}[];
@@ -32,11 +32,21 @@ function removeDocuments(db: Database, column: "channel_id" | "uploader_id", id:
   return remove(db, "documents", `${column}=?`, id);
 }
 
+export function deleteDocumentData(db: Database, docId: string) {
+  return removeDocuments(db, "id", docId);
+}
+
 export function deleteChannelData(db: Database, channelId: string, filesDir?: string) {
   const files = db.transaction(() => {
     const files = removeDocuments(db, "channel_id", channelId);
     if (has(db, "approval_requests")) db.query(`UPDATE approval_requests SET status='failed',result_json=?
       WHERE channel_id=? AND status='pending'`).run(JSON.stringify({ error: "Channel removed" }), channelId);
+    if (has(db, "stream_events")) {
+      const members = db.query<{ user_id: string }, [string]>("SELECT user_id FROM channel_members WHERE channel_id=?").all(channelId);
+      const notify = db.query(`INSERT INTO stream_events (type,actor_id,target_user_id,payload,created_at)
+        VALUES ('channel.changed',?,?,'{}',?)`);
+      for (const member of members) notify.run(DELETED_USER, member.user_id, Date.now());
+    }
     for (const [table, where] of [
       ["bot_job_triggers", "message_id IN (SELECT id FROM messages WHERE channel_id=?)"],
       ["bot_message_hops", "message_id IN (SELECT id FROM messages WHERE channel_id=?)"],

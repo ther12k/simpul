@@ -3,7 +3,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEq
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { z } from "zod";
-import { COMPANION_SUGGESTIONS, type Authority } from "./authority";
+import { COMPANION_SUGGESTIONS, MCP_SCOPES, type Authority } from "./authority";
 import type { Channels } from "./channels";
 import { openAIAdapter, type ModelAdapter } from "./bot";
 
@@ -214,13 +214,13 @@ export function createAttach(db: Database, channels: Channels, authority: Author
   }
 
   /* ---- external companion (Bearer) ---- */
-  const COMPANION_SCOPES = ["read", "chat.write"];
   function attachCompanion(ownerId: string, input: { name: string; channelIds: string[]; scopes?: string[] }) {
-    const scopes = [...new Set(input.scopes ?? COMPANION_SCOPES)];
-    if (scopes.some((s) => !COMPANION_SCOPES.includes(s))) return err("Invalid companion scope", 422);
+    const scopes = [...new Set(input.scopes ?? ["read", "chat.write"])];
+    if (scopes.some((s) => !(MCP_SCOPES as readonly string[]).includes(s))) return err("Invalid companion scope", 422);
     if (!scopes.includes("read")) return err("Companion needs read scope", 422);
     const channelIds = [...new Set(input.channelIds)];
-    if (!channelIds.length) return err("Select at least one channel", 422);
+    if (!channelIds.length && !scopes.includes("structure.write") && !scopes.includes("sidebar.write"))
+      return err("Select at least one channel", 422);
     for (const cid of channelIds) {
       if (!channels.isMember(cid, ownerId)) return err(`Owner not member of ${cid}`, 403);
       if (channels.channelExists(cid)?.kind === "dm") return err("Companions cannot join direct messages", 422);
@@ -265,11 +265,12 @@ export function createAttach(db: Database, channels: Channels, authority: Author
 
   /** Bearer auth. Constant-shape: hash lookup, revoked = 401. */
   function authenticateCompanion(authHeader: string | null) {
-    const token = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null;
+    const token = /^Bearer (simpul_ext_[A-Za-z0-9_-]{43})$/i.exec(authHeader ?? "")?.[1];
     if (!token) return null;
-    const r = db.query("SELECT * FROM companions WHERE token_hash=?").get(sha256(token)) as any;
+    const hash = sha256(token);
+    const r = db.query("SELECT * FROM companions WHERE token_hash=?").get(hash) as any;
     if (!r || r.revoked_at !== null || !db.query("SELECT 1 FROM users WHERE id=?").get(r.owner_id)) return null;
-    const a = Buffer.from(sha256(token)), b = Buffer.from(r.token_hash);
+    const a = Buffer.from(hash), b = Buffer.from(r.token_hash);
     if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
     db.query("UPDATE companions SET last_used_at=? WHERE id=?").run(now(), r.id);
     return { id: r.id as string, ownerId: r.owner_id as string, name: r.name as string,

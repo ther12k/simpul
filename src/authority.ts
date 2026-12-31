@@ -12,17 +12,24 @@ import type { EventHub } from "./events";
 export type PrincipalType = "human" | "bot_internal" | "bot_external";
 export type Tier = 1 | 2 | 3;
 
+export const MCP_SCOPES = ["read", "chat.write", "task.write", "doc.write", "structure.write", "sidebar.write", "destructive.request"] as const;
+
 export const ACTION_TIERS: Record<string, Tier> = {
   "channel.list": 1, "channel.read": 1, "message.list": 1, "message.search": 1,
   "task.list": 1, "task.read": 1, "approval.list": 1, "doc.list": 1, "doc.read": 1,
   "channel.create": 2, "channel.member_add": 2, "message.post": 2, "thread.reply": 2,
   "task.create": 2, "task.update": 2, "task.complete": 2, "task.checklist": 2,
   "doc.upload": 2, "ui.present_doc": 2,
-  "channel.delete": 3, "channel.member_remove": 3, "task.delete": 3,
+  "channel.update": 2, "member.list": 1, "member.directory": 1, "channel.member_role": 3,
+  "message.edit": 2, "message.read_state": 2, "message.delete": 3,
+  "sidebar.list": 1, "sidebar.update": 2, "group.create": 2, "group.update": 2, "group.delete": 3,
+  "channel.delete": 3, "channel.member_remove": 3, "task.delete": 3, "doc.delete": 3,
 };
 export const tierOf = (action: string): Tier | null => Object.hasOwn(ACTION_TIERS, action) ? ACTION_TIERS[action]! : null;
 export const roleFor = (action: string): ("owner" | "admin")[] | undefined =>
-  action === "channel.delete" || action === "channel.member_remove" ? ["owner", "admin"] : undefined;
+  action === "channel.member_role" ? ["owner"] :
+    ["channel.delete", "channel.update", "channel.member_add", "channel.member_remove", "member.directory", "message.delete", "doc.delete"].includes(action)
+      ? ["owner", "admin"] : undefined;
 export const COMPANION_SUGGESTIONS = new Set(["channel.create", "task.create"]);
 const COMPANION_ACTIONS = new Set(["channel.list", "channel.read", "message.list", "message.post", "thread.reply"]);
 
@@ -36,10 +43,14 @@ const ACTION_SCOPE: Record<string, string> = {
   "channel.delete": "structure.write", "channel.member_remove": "structure.write",
   "task.create": "task.write", "task.update": "task.write", "task.complete": "task.write",
   "task.checklist": "task.write", "task.delete": "task.write",
-  "doc.upload": "doc.write", "ui.present_doc": "ui.present",
+  "doc.upload": "doc.write", "ui.present_doc": "ui.present", "doc.delete": "doc.write",
+  "message.edit": "chat.write", "message.read_state": "chat.write", "message.delete": "chat.write",
+  "channel.update": "structure.write", "channel.member_role": "structure.write", "member.directory": "structure.write", "member.list": "read",
+  "sidebar.list": "sidebar.write", "sidebar.update": "sidebar.write", "group.create": "sidebar.write",
+  "group.update": "sidebar.write", "group.delete": "sidebar.write",
 };
 export const DEFAULT_SCOPES: Record<PrincipalType, string[]> = {
-  human: ["read", "chat.write", "structure.write", "task.write", "doc.write", "ui.present"],
+  human: [...MCP_SCOPES, "ui.present"],
   bot_internal: ["read", "chat.write", "structure.write", "task.write", "doc.write", "ui.present"],
   bot_external: ["read", "chat.write"], // companion: talk, never act structurally
 };
@@ -66,6 +77,10 @@ export function migrateAuthority(db: Database): void {
     );
     CREATE INDEX IF NOT EXISTS approvals_approver ON approval_requests(approver_id, status, created_at);
   `);
+  db.transaction(() => {
+    if (!db.query("SELECT 1 FROM pragma_table_info('approval_requests') WHERE name='mcp'").get())
+      db.exec("ALTER TABLE approval_requests ADD COLUMN mcp INTEGER NOT NULL DEFAULT 0");
+  }).immediate();
 }
 
 export const canonical = (v: unknown): string => {
@@ -153,23 +168,55 @@ export function createAuthority(db: Database, opts: { now?: () => number; hub?: 
     return { allow: true, tier, needsApproval: tier === 3 && type !== "human" };
   }
 
+  /** MCP is a separate surface: legacy companion HTTP cannot use these grants. */
+  function authorizeMcp(input: { actorId: string; action: string; channelId?: string | null }): Decision {
+    const { actorId, action, channelId } = input;
+    const tier = tierOf(action);
+    const p = principal(actorId);
+    const deny = (reason: string): Decision => {
+      audit(actorId, p?.owner_id ?? null, "authority.mcp_deny", channelId ?? undefined, { action, reason });
+      return { allow: false, tier, reason };
+    };
+    if (tier === null || action === "ui.present_doc" || action === "approval.list") return deny("Not an MCP action");
+    const scope = ACTION_SCOPE[action]!;
+    if (p?.type !== "bot_external" || !p.owner_id || !db.query(`SELECT 1 FROM companions c
+      JOIN users owner ON owner.id=c.owner_id JOIN users agent ON agent.id=c.id
+      WHERE c.id=? AND c.owner_id=? AND c.revoked_at IS NULL`).get(actorId, p.owner_id)) return deny("Inactive companion");
+    const owner = principal(p.owner_id);
+    if (owner && owner.type !== "human") return deny("Owner is not human");
+    const scopes = scopesOf(actorId);
+    if (!scopes.includes(scope)) return deny(`Missing scope ${scope}`);
+    if (tier === 3 && !scopes.includes("destructive.request")) return deny("Missing scope destructive.request");
+    if (owner && !scopesOf(owner.id).includes(scope)) return deny(`Owner lacks scope ${scope}`);
+    if (channelId) {
+      if (!db.query(`SELECT 1 FROM companion_channels a JOIN channels c ON c.id=a.channel_id
+        WHERE a.companion_id=? AND a.channel_id=? AND c.kind!='dm'`).get(actorId, channelId) || !isMember(channelId, actorId))
+        return deny("Conversation not granted");
+      const member = isMember(channelId, p.owner_id);
+      if (!member) return deny("Owner is not a member");
+      const roles = roleFor(action);
+      if (roles && !roles.some((role) => role === member.role)) return deny(`Owner requires role ${roles.join("/")}`);
+    }
+    return { allow: true, tier, needsApproval: tier === 3 };
+  }
+
   // ---- approvals: exact args, consume-once, 15 min ----
   const APPROVAL_TTL_MS = 15 * 60_000;
   const invalidate = (actorId: string, targetUserId: string) =>
     opts.hub?.invalidate({ type: "approval.changed", actorId, targetUserId });
   const requestApproval = db.transaction((input: {
     action: string; args: Record<string, unknown>; requestedBy: string;
-    approverId: string; channelId?: string | null; suggested?: boolean;
+    approverId: string; channelId?: string | null; suggested?: boolean; mcp?: boolean;
   }) => {
     if (tierOf(input.action) === null) throw new Error(`Unknown action ${input.action}`);
     if (!input.suggested && tierOf(input.action) !== 3) throw new Error("Only Tier3 actions need approval");
     const id = crypto.randomUUID();
     const argsJson = canonical(input.args);
     db.query(`INSERT INTO approval_requests
-      (id,action,args_json,args_hash,requested_by,approver_id,channel_id,status,created_at,expires_at)
-      VALUES (?,?,?,?,?,?,?,'pending',?,?)`)
+      (id,action,args_json,args_hash,requested_by,approver_id,channel_id,status,created_at,expires_at,mcp)
+      VALUES (?,?,?,?,?,?,?,'pending',?,?,?)`)
       .run(id, input.action, argsJson, argsHash(input.args), input.requestedBy,
-        input.approverId, input.channelId ?? null, now(), now() + APPROVAL_TTL_MS);
+        input.approverId, input.channelId ?? null, now(), now() + APPROVAL_TTL_MS, +!!input.mcp);
     audit(input.requestedBy, input.approverId, "approval.requested", id,
       { action: input.action, args: input.args });
     invalidate(input.requestedBy, input.approverId);
@@ -200,7 +247,7 @@ export function createAuthority(db: Database, opts: { now?: () => number; hub?: 
   /** Approve + execute stored exact args, consuming the approval once.
    * execute receives parsed stored args only — caller args are never trusted. */
   const approve = db.transaction((id: string, approverId: string,
-    execute: (action: string, args: Record<string, unknown>, actorId: string) => unknown) => {
+    execute: (action: string, args: Record<string, unknown>, actorId: string, mcpRequester?: string) => unknown) => {
     const r = db.query("SELECT * FROM approval_requests WHERE id=?").get(id) as any;
     if (!r) return { error: "Approval not found", status: 404 };
     if (r.approver_id !== approverId) {
@@ -240,7 +287,13 @@ export function createAuthority(db: Database, opts: { now?: () => number; hub?: 
       return denied("Approval target no longer matches");
     const requireRole = roleFor(r.action);
     let actorId = requester.id;
-    if (requester.type === "bot_internal" && tierOf(r.action) === 3) {
+    if (r.mcp) {
+      if (requester.type !== "bot_external" || tierOf(r.action) !== 3 || (channelId === null && r.action !== "group.delete"))
+        return denied("Invalid MCP approval target");
+      const check = authorizeMcp({ actorId, action: r.action, channelId });
+      if (!check.allow) return denied(check.reason);
+      actorId = approverId;
+    } else if (requester.type === "bot_internal" && tierOf(r.action) === 3) {
       if (db.query("SELECT 1 FROM bot_settings WHERE key IN ('kill:global',?) AND value='1'").get(`kill:${requester.id}`))
         return denied("Bot is stopped");
       const check = authorize({ actorId, action: r.action, channelId, requireRole });
@@ -265,7 +318,7 @@ export function createAuthority(db: Database, opts: { now?: () => number; hub?: 
     invalidate(approverId, approverId);
     try {
       return db.transaction(() => {
-        const result = execute(r.action, args, actorId);
+        const result = execute(r.action, args, actorId, r.mcp ? requester.id : undefined);
         db.query("UPDATE approval_requests SET result_json=? WHERE id=?")
           .run(JSON.stringify(result ?? null), id);
         audit(r.requested_by, approverId, "approval.consumed", id, { action: r.action, args, result });
@@ -296,7 +349,7 @@ export function createAuthority(db: Database, opts: { now?: () => number; hub?: 
     return { approval: getApproval(id)! };
   }).immediate;
 
-  return { authorize, ensurePrincipal, principal, scopesOf, audit,
+  return { authorize, authorizeMcp, ensurePrincipal, principal, scopesOf, audit,
     requestApproval, getApproval, listApprovals, approve, reject, APPROVAL_TTL_MS };
 }
 export type Authority = ReturnType<typeof createAuthority>;

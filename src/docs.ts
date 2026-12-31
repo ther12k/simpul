@@ -4,6 +4,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { recordEvent, type EventHub } from "./events";
 import type { Authority } from "./authority";
+import { deleteDocumentData } from "./retention";
 
 /** Slice 4: docs upload + viewer + present.
  * Policy: magic-byte sniffing decides kind (declared mime/ext must agree),
@@ -151,8 +152,9 @@ export function createDocs(db: Database, hub: EventHub, authority: Authority, op
     return expected.length === given.length && timingSafeEqual(expected, given);
   }
 
-  async function upload(input: { channelId: string; uploaderId: string; name: string; declaredMime: string; bytes: Uint8Array }) {
-    const decision = authority.authorize({ actorId: input.uploaderId, action: "doc.upload", channelId: input.channelId });
+  async function upload(input: { channelId: string; uploaderId: string; name: string; declaredMime: string; bytes: Uint8Array; mcp?: boolean }) {
+    const authorize = input.mcp ? authority.authorizeMcp : authority.authorize;
+    const decision = authorize({ actorId: input.uploaderId, action: "doc.upload", channelId: input.channelId });
     if (!decision.allow) return { error: decision.reason, status: 403 };
     const check = checkUpload(input.name, input.declaredMime, input.bytes);
     if (!check.ok) return { error: check.error, status: check.status };
@@ -164,13 +166,14 @@ export function createDocs(db: Database, hub: EventHub, authority: Authority, op
     const safeName = input.name.replace(/[^\w.\- ]+/g, "_").slice(0, 200) || `doc.${check.ext}`;
     try {
       const current = db.transaction(() => {
-        const current = authority.authorize({ actorId: input.uploaderId, action: "doc.upload", channelId: input.channelId });
+        const current = authorize({ actorId: input.uploaderId, action: "doc.upload", channelId: input.channelId });
         if (!current.allow) return current;
         db.query(`INSERT INTO documents VALUES (?,?,?,?,?,?,?,?,?,?)`)
           .run(id, input.channelId, input.uploaderId, safeName, check.kind, check.mime,
             input.bytes.length, sha256, storageName, now());
         authority.audit(input.uploaderId, null, "doc.upload", id,
           { channelId: input.channelId, name: safeName, kind: check.kind, size: input.bytes.length, sha256 });
+        hub.invalidate({ type: "doc.uploaded", channelId: input.channelId, actorId: input.uploaderId });
         return current;
       }).immediate();
       if (!current.allow) {
@@ -185,18 +188,19 @@ export function createDocs(db: Database, hub: EventHub, authority: Authority, op
     return { doc, url: signedUrl(id, input.uploaderId) };
   }
 
-  function listDocs(channelId: string, userId: string) {
-    const decision = authority.authorize({ actorId: userId, action: "doc.list", channelId });
+  function listDocs(channelId: string, userId: string, mcp = false) {
+    const decision = (mcp ? authority.authorizeMcp : authority.authorize)({ actorId: userId, action: "doc.list", channelId });
     if (!decision.allow) return { error: decision.reason, status: 403 };
     const rows = db.query("SELECT * FROM documents WHERE channel_id=? ORDER BY created_at DESC LIMIT 200")
       .all(channelId) as any[];
     return { docs: rows.map((r) => ({ ...rowToDoc(r), url: signedUrl(r.id, userId) })) };
   }
 
-  function getDoc(docId: string, userId: string) {
+  function getDoc(docId: string, userId: string, mcpChannelId?: string) {
     const r = getRow(docId);
     if (!r) return { error: "Document not found", status: 404 };
-    const decision = authority.authorize({ actorId: userId, action: "doc.read", channelId: r.channel_id });
+    if (mcpChannelId !== undefined && r.channel_id !== mcpChannelId) return { error: "Document not found", status: 404 };
+    const decision = (mcpChannelId === undefined ? authority.authorize : authority.authorizeMcp)({ actorId: userId, action: "doc.read", channelId: r.channel_id });
     if (!decision.allow) return { error: decision.reason, status: 403 };
     return { doc: { ...rowToDoc(r), url: signedUrl(docId, userId) } };
   }
@@ -208,6 +212,8 @@ export function createDocs(db: Database, hub: EventHub, authority: Authority, op
     if (!r) return { error: "Document not found", status: 404 };
     if (!verifySigned(docId, userId, exp, sig)) return { error: "Signed URL expired or invalid", status: 403 };
     if (!isMember(r.channel_id, userId)) return { error: "Not a channel member", status: 403 };
+    if (userId.startsWith("ext:") && !authority.authorizeMcp({ actorId: userId, action: "doc.read", channelId: r.channel_id }).allow)
+      return { error: "Companion no longer has access", status: 403 };
     const file = fileAt(r.storage_path);
     if (!(await file.exists())) return { error: "File missing from storage", status: 410 };
     return { doc: rowToDoc(r), file };
@@ -255,6 +261,13 @@ export function createDocs(db: Database, hub: EventHub, authority: Authority, op
     return { doc, wrapped: wrapUntrustedDoc(doc, text) };
   }
 
-  return { upload, listDocs, getDoc, serveSigned, present, readForBot, signedUrl, verifySigned, dir };
+  const deleteDoc = db.transaction((channelId: string, docId: string, actorId: string) => {
+    if (getRow(docId)?.channel_id !== channelId) return { error: "Document not found", status: 404 };
+    deleteDocumentData(db, docId);
+    hub.invalidate({ type: "doc.uploaded", channelId, actorId });
+    return { ok: true };
+  }).immediate;
+
+  return { upload, listDocs, getDoc, deleteDoc, serveSigned, present, readForBot, signedUrl, verifySigned, dir };
 }
 export type Docs = ReturnType<typeof createDocs>;
