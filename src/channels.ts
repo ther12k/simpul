@@ -88,6 +88,52 @@ export function migrateChannels(db: Database): void {
       GROUP BY m.channel_id, m.user_id, msg.parent_id;
     `);
   }).immediate();
+  db.transaction(() => {
+    if (!db.query(`SELECT 1 FROM messages p JOIN messages m ON m.parent_id=p.id
+      WHERE p.parent_id IS NOT NULL LIMIT 1`).get()) return;
+    db.exec(`
+      CREATE TEMP TABLE nested_replies (id INTEGER PRIMARY KEY, root_id INTEGER NOT NULL);
+      INSERT INTO nested_replies
+      WITH RECURSIVE ancestors(id, channel_id, ancestor_id) AS (
+        SELECT m.id, m.channel_id, p.id FROM messages m
+        JOIN messages p ON p.id=m.parent_id AND p.channel_id=m.channel_id
+        WHERE p.parent_id IS NOT NULL
+        UNION ALL
+        SELECT a.id, a.channel_id, p.parent_id FROM ancestors a
+        JOIN messages p ON p.id=a.ancestor_id AND p.channel_id=a.channel_id
+        WHERE p.parent_id < p.id
+      )
+      SELECT a.id, p.id FROM ancestors a
+      JOIN messages p ON p.id=a.ancestor_id AND p.channel_id=a.channel_id
+      WHERE p.parent_id IS NULL;
+
+      -- Keep the read prefix without silently acknowledging formerly unread replies.
+      WITH affected AS (SELECT DISTINCT root_id FROM nested_replies),
+      replies AS (
+        SELECT m.*, m.parent_id AS root_id FROM affected a JOIN messages m ON m.parent_id=a.root_id
+        UNION ALL
+        SELECT m.*, n.root_id FROM nested_replies n JOIN messages m ON m.id=n.id
+      )
+      INSERT INTO thread_reads
+      SELECT r.channel_id, m.user_id, r.root_id,
+        MIN(MAX(COALESCE(t.last_read_message_id, 0)),
+          COALESCE(MIN(CASE WHEN r.author_id != m.user_id AND r.id > COALESCE(t.last_read_message_id, 0)
+            THEN r.id - 1 END), MAX(r.id)))
+      FROM replies r JOIN channel_members m ON m.channel_id=r.channel_id
+      LEFT JOIN thread_reads t ON t.channel_id=r.channel_id AND t.user_id=m.user_id AND t.parent_id=r.parent_id
+      GROUP BY r.channel_id, m.user_id, r.root_id
+      ON CONFLICT(channel_id, user_id, parent_id) DO UPDATE SET last_read_message_id=excluded.last_read_message_id;
+      DELETE FROM thread_reads WHERE parent_id IN (SELECT m.parent_id FROM nested_replies n JOIN messages m ON m.id=n.id);
+      UPDATE messages AS m SET parent_id=n.root_id FROM nested_replies n WHERE m.id=n.id;
+    `);
+    if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='stream_events'").get()) {
+      db.exec(`UPDATE stream_events AS e
+        SET payload=json_set(e.payload, '$.message.parentId', n.root_id)
+        FROM nested_replies n
+        WHERE e.type IN ('message.created', 'mention') AND json_extract(e.payload, '$.message.id')=n.id`);
+    }
+    db.exec("DROP TABLE nested_replies");
+  }).immediate();
 }
 
 const channelRow = (r: any): Channel => {
@@ -240,22 +286,21 @@ export function createChannels(db: Database, hub?: EventHub) {
     if (!channelExists(input.channelId)) return { error: "Channel not found", status: 404 };
     if (!membership(input.channelId, input.authorId)) return { error: "Not a member", status: 403 };
 
+    let parentId: number | null = null;
+    if (input.parentId !== undefined) {
+      const parent = db.query("SELECT id, parent_id FROM messages WHERE id = ? AND channel_id = ?")
+        .get(input.parentId, input.channelId) as { id: number; parent_id: number | null } | null;
+      if (!parent) return { error: "Parent message not in this channel", status: 422 };
+      parentId = parent.parent_id ?? parent.id;
+    }
     if (input.idempotencyKey) {
       const prior = db.query("SELECT * FROM messages WHERE author_id = ? AND idempotency_key = ?")
         .get(input.authorId, input.idempotencyKey) as any;
       if (prior) {
-        if (prior.channel_id !== input.channelId || prior.body !== input.body ||
-            (prior.parent_id ?? undefined) !== input.parentId) {
+        if (prior.channel_id !== input.channelId || prior.body !== input.body || prior.parent_id !== parentId) {
           return { error: "Idempotency key reused with different payload", status: 409 };
         }
         return { message: getMessage(prior.id)!, replayed: true };
-      }
-    }
-    if (input.parentId !== undefined) {
-      const parent = db.query("SELECT channel_id FROM messages WHERE id = ?")
-        .get(input.parentId) as { channel_id: string } | null;
-      if (!parent || parent.channel_id !== input.channelId) {
-        return { error: "Parent message not in this channel", status: 422 };
       }
     }
     const mentions = parseMentions(input.channelId, input.body, input.mentionUserIds);
@@ -265,7 +310,7 @@ export function createChannels(db: Database, hub?: EventHub) {
       const row = db.query(`INSERT INTO messages
         (channel_id, author_id, parent_id, body, idempotency_key, created_at)
         VALUES (?,?,?,?,?,?) RETURNING id`)
-        .get(input.channelId, input.authorId, input.parentId ?? null, input.body,
+        .get(input.channelId, input.authorId, parentId, input.body,
           input.idempotencyKey ?? null, Date.now()) as { id: number };
       id = row.id;
       for (const uid of mentions) {
@@ -311,11 +356,12 @@ export function createChannels(db: Database, hub?: EventHub) {
   function thread(channelId: string, userId: string, parentId: number) {
     if (!channelExists(channelId)) return { error: "Channel not found", status: 404 };
     if (!membership(channelId, userId)) return { error: "Not a member", status: 403 };
-    const parent = getMessage(parentId);
-    if (!parent || parent.channelId !== channelId) return { error: "Message not in this channel", status: 404 };
+    const target = getMessage(parentId);
+    if (!target || target.channelId !== channelId) return { error: "Message not in this channel", status: 404 };
+    const parent = target.parentId === null ? target : getMessage(target.parentId)!;
     const rows = db.query(`SELECT msg.*, u.name AS author_name FROM messages msg
       JOIN users u ON u.id = msg.author_id
-      WHERE msg.parent_id = ? ORDER BY msg.id ASC`).all(parentId) as any[];
+      WHERE msg.parent_id = ? ORDER BY msg.id ASC`).all(parent.id) as any[];
     return { parent, replies: rows.map(messageRow) };
   }
 

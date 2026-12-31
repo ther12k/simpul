@@ -289,7 +289,7 @@ test("desktop marks only the displayed timeline and open thread as read", async 
     };
     const first = await add("First visible root");
     const second = await add("Second visible root");
-    await add("First collapsed reply", first);
+    const reply = await add("First collapsed reply", first);
     await add("Second collapsed reply", second);
     await add("Newer timeline item");
     const messages = page.getByLabel("Messages", { exact: true });
@@ -308,10 +308,11 @@ test("desktop marks only the displayed timeline and open thread as read", async 
     await expect.poll(unread).toBe(1);
     await expect(threadButton("Second visible root")).toHaveAccessibleName("1 reply 1 unread");
     await page.getByRole("button", { name: "Context", exact: true }).click();
-    await add("Reply while thread tab is hidden", first);
+    await add("Reply while thread tab is hidden", reply);
     await expect(threadButton("First visible root")).toHaveAccessibleName("2 replies 1 unread");
     await expect.poll(unread).toBe(2);
     await page.getByRole("navigation", { name: "Conversation panel views" }).getByRole("button", { name: "Thread", exact: true }).click();
+    await expect(page.getByLabel("Thread messages").getByText("Reply while thread tab is hidden")).toBeVisible();
     await expect.poll(unread).toBe(1);
     await threadButton("Second visible root").click();
     await expect.poll(unread).toBe(0);
@@ -358,6 +359,69 @@ test("desktop workspace tasks span conversations while linked tasks stay in thei
     expect.objectContaining({ title: "Workspace only", channelId: null }),
     expect.objectContaining({ title: "Alpha from linked view", channelId: alpha }),
   ]));
+});
+
+test("workspace and linked task pages advance independently beyond the old workspace cap", async ({ page }) => {
+  await page.goto("/");
+  await passkey(page);
+  await register(page, "Task Pagination");
+  const unrelated = await createChannel(page, "earlier-tasks");
+  const target = await createChannel(page, "linked-pagination");
+  for (let i = 1; i <= 201; i++) {
+    expect((await write(page, "/api/tasks", { channelId: unrelated, title: `Earlier ${i}`, dueAt: i })).status()).toBe(201);
+  }
+  for (let i = 1; i <= 51; i++) {
+    expect((await write(page, "/api/tasks", { channelId: target, title: `Linked ${i}`, dueAt: 1000 + i })).status()).toBe(201);
+  }
+  const defaultPage = await (await page.request.get("/api/tasks")).json();
+  expect(defaultPage.tasks).toHaveLength(200);
+  expect(defaultPage.total).toBe(252);
+  expect(defaultPage.tasks.every((task: { channelId: string }) => task.channelId === unrelated)).toBe(true);
+  expect((await page.request.get("/api/tasks?cursor=invalid")).status()).toBe(422);
+
+  const main = page.getByRole("main");
+  const rail = page.getByRole("navigation", { name: "Desktop workspace views" });
+  const tabs = main.getByRole("navigation", { name: "Conversation views" });
+  const loadMore = main.getByRole("button", { name: "Load more tasks" });
+  await page.getByRole("button", { name: "linked-pagination", exact: true }).click();
+  await tabs.getByRole("button", { name: "Linked tasks 51" }).click();
+  await expect(main.getByRole("checkbox", { name: "Complete Linked 1", exact: true })).toBeVisible();
+  await expect(main.getByRole("checkbox")).toHaveCount(50);
+  await loadMore.click();
+  await expect(main.getByRole("checkbox")).toHaveCount(51);
+  await expect(loadMore).toHaveCount(0);
+  const last = main.getByRole("checkbox", { name: "Complete Linked 51", exact: true });
+  await last.click();
+  await expect(last).toBeChecked();
+  await expect(main.getByRole("checkbox")).toHaveCount(51);
+
+  await rail.getByRole("button", { name: "Tasks", exact: true }).click();
+  await expect(main.getByRole("checkbox")).toHaveCount(50);
+  await expect(main.getByRole("checkbox", { name: "Complete Earlier 51", exact: true })).toHaveCount(0);
+  await loadMore.click();
+  await expect(main.getByRole("checkbox")).toHaveCount(100);
+  await expect(main.getByRole("checkbox", { name: "Complete Earlier 51", exact: true })).toBeVisible();
+  await expect(last).toHaveCount(0);
+
+  await page.getByRole("button", { name: "earlier-tasks", exact: true }).click();
+  await tabs.getByRole("button", { name: "Linked tasks 201" }).click();
+  await expect(main.getByRole("checkbox")).toHaveCount(50);
+  await expect(last).toHaveCount(0);
+});
+
+test("desktop workspace renders at 1280px in dark and light themes", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto("/?demo&theme=dark");
+  const rail = page.getByRole("navigation", { name: "Desktop workspace views" });
+  await expect(rail).toBeVisible();
+  await expect(page.getByRole("heading", { name: "# umum", exact: true })).toBeVisible();
+  await expect(page.getByLabel("Thread messages").getByText("Siap, thread ini ya biar rapi.")).toBeVisible();
+  for (const theme of ["dark", "light"]) {
+    await page.getByRole("button", { name: theme === "dark" ? "Dark" : "Light", exact: true }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    expect(await page.locator(".layout").evaluate((el) => el.scrollWidth)).toBe(1280);
+    await page.screenshot({ path: testInfo.outputPath(`slice-8-desktop-${theme}.png`), animations: "disabled" });
+  }
 });
 
 test("mobile starts in chat, opens tasks and docs as separate views, and logout clears the workspace", async ({ page }) => {

@@ -180,4 +180,44 @@ describe("slice3 tasks", () => {
     expect(tasks.createTask({ actorId: "ext1", channelId, title: "nope" }))
       .toMatchObject({ status: 403 });
   });
+
+  test("task cursors preserve order through tied due dates, undated tasks, and access filters", () => {
+    const { db, tasks, channels, channelId } = setup();
+    try {
+      const add = (title: string, dueAt: number | null, channel: string | null = channelId, actorId = "u1") => {
+        const result = tasks.createTask({ actorId, channelId: channel, title, dueAt, assigneeId: actorId });
+        if ("error" in result) throw new Error(result.error);
+        return result.task.id;
+      };
+      const tied = [add("Tied 1", 10), add("Tied 2", 10), add("Tied 3", 10)].sort();
+      const early = add("Early", 1);
+      const undated = add("Undated", null);
+      const personal = add("Personal", 2, null);
+      const secret = channels.createChannel({ kind: "channel", name: "Hidden", creatorId: "u3" });
+      if ("error" in secret) throw new Error(secret.error);
+      add("Hidden task", 3, secret.channel.id, "u3");
+      const collect = (channelId?: string) => {
+        const ids: string[] = [];
+        let cursor: string | undefined;
+        do {
+          const page = tasks.listTasks("u1", { channelId, limit: 2, cursor });
+          if ("error" in page) throw new Error(page.error);
+          expect(page.total).toBe(channelId ? 5 : 6);
+          expect(page.myOpen).toBe(page.total);
+          ids.push(...page.tasks.map((task) => task.id));
+          cursor = page.nextCursor ?? undefined;
+          if (ids.length > 6) throw new Error("Task cursor did not advance");
+        } while (cursor);
+        return ids;
+      };
+      expect(collect()).toEqual([early, personal, ...tied, undated]);
+      expect(collect(channelId)).toEqual([early, ...tied, undated]);
+      expect(tasks.listTasks("u1", { cursor: "invalid" })).toMatchObject({ status: 422 });
+      const page = tasks.listTasks("u1", { channelId, limit: 1 });
+      if ("error" in page) throw new Error(page.error);
+      expect(tasks.listTasks("u3", { channelId, cursor: page.nextCursor! })).toMatchObject({ status: 403 });
+    } finally {
+      db.close();
+    }
+  });
 });

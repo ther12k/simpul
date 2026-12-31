@@ -480,11 +480,13 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
         before: [sessions.guard()],
         query: z.object({ channelId: z.string().min(1).optional(),
           assigneeId: z.string().min(1).optional(),
-          status: z.enum(["open", "doing", "done", "cancelled"]).optional() }),
+          status: z.enum(["open", "doing", "done", "cancelled"]).optional(),
+          limit: z.coerce.number().int().min(1).max(200).optional(),
+          cursor: z.string().min(1).max(2048).optional() }),
         handler: (ctx) => {
           const r = tasks.listTasks(ctx.session!.data.userId, ctx.query);
           if ("error" in r) return fail(r);
-          return json(200, { tasks: r.tasks });
+          return json(200, r);
         },
       }),
       POST: route({

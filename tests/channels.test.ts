@@ -107,6 +107,35 @@ describe("slice 1a channels/messages", () => {
       { body: "salah kamar", parentId: rootId })).status).toBe(422);
   });
 
+  test("replying to a reply uses the root for storage, idempotency, and unread state", async () => {
+    const { channel } = await (await post("api/channels", rizky, {
+      kind: "channel", name: "reply routing", memberIds: [budiId],
+    })).json() as any;
+    const path = `api/channels/${channel.id}`;
+    const send = async (body: string, parentId?: number, idempotencyKey?: string) => {
+      const res = await post(`${path}/messages`, rizky, { body, parentId, idempotencyKey });
+      return { status: res.status, ...(await res.json() as any) };
+    };
+    const { message: root } = await send("Root");
+    const { message: reply } = await send("First reply", root.id);
+    const nested = await send("Reply to reply", reply.id, "nested-reply");
+    expect(nested).toMatchObject({ status: 201, message: { parentId: root.id } });
+    expect(await send("Reply to reply", root.id, "nested-reply")).toMatchObject({
+      status: 200, message: { id: nested.message.id, parentId: root.id },
+    });
+    expect((await send("Different conversation", rootId)).status).toBe(422);
+    expect((await send("Missing parent", 999_999)).status).toBe(422);
+    for (const target of [root, reply, nested.message]) {
+      expect(await (await get(`${path}/messages/${target.id}/thread`, budi)).json()).toMatchObject({
+        parent: { id: root.id }, replies: [{ id: reply.id }, { id: nested.message.id }],
+      });
+    }
+    expect(await (await get(path, budi)).json()).toMatchObject({ channel: { unreadThreads: { [root.id]: 2 } } });
+    expect(await (await post(`${path}/read`, budi, { messageId: nested.message.id })).json()).toMatchObject({
+      parentId: root.id, unread: 1,
+    });
+  });
+
   test("unread count + last_read cursor (own messages never unread)", async () => {
     let mine = await (await get("api/channels", budi)).json() as any;
     expect(mine.channels.find((c: any) => c.id === channelId).unread).toBe(1); // Rizky root
@@ -239,6 +268,45 @@ test("thread cursor migration preserves historical reads once and does not ackno
     const restarted = createChannels(db);
     expect(restarted.getChannel(channelId, "reader")).toMatchObject({ unread: 1, unreadThreads: { [parent]: 1 } });
     expect(restarted.markRead(channelId, "reader", unreadReply)).toMatchObject({ unread: 0 });
+  } finally {
+    db.close();
+  }
+});
+
+test("migration flattens legacy nested replies and keeps unread replies and replay under the original root", () => {
+  const db = openDb(":memory:");
+  try {
+    migrateAuth(db); migrateEvents(db);
+    db.exec("INSERT INTO users VALUES ('author','Author','admin',0),('reader','Reader','member',0)");
+    const legacy = createChannels(db);
+    const created = legacy.createChannel({ kind: "channel", name: "Legacy", creatorId: "author", memberIds: ["reader"] });
+    if ("error" in created) throw new Error(created.error);
+    const channelId = created.channel.id;
+    const post = (body: string, parentId?: number) => {
+      const result = legacy.postMessage({ channelId, authorId: "author", body, parentId });
+      if ("error" in result) throw new Error(result.error);
+      return result.message;
+    };
+    const root = post("Root");
+    const reply = post("Direct reply", root.id);
+    const nested = post("Nested reply", root.id);
+    const deeper = post("Deeper reply", root.id);
+    db.query("UPDATE messages SET parent_id=? WHERE id=?").run(reply.id, nested.id);
+    db.query("UPDATE messages SET parent_id=? WHERE id=?").run(nested.id, deeper.id);
+    db.query("UPDATE stream_events SET payload=json_set(payload,'$.message.parentId',?) WHERE json_extract(payload,'$.message.id')=?")
+      .run(nested.id, deeper.id);
+    legacy.markRead(channelId, "reader", root.id);
+    legacy.markRead(channelId, "reader", reply.id);
+    legacy.markRead(channelId, "reader", nested.id);
+    const upgraded = createChannels(db);
+    expect(upgraded.thread(channelId, "reader", nested.id)).toMatchObject({
+      parent: { id: root.id },
+      replies: [reply, nested, deeper].map(({ id }) => ({ id, parentId: root.id })),
+    });
+    expect(upgraded.getChannel(channelId, "reader")).toMatchObject({ unread: 1, unreadThreads: { [root.id]: 1 } });
+    expect(db.query("SELECT json_extract(payload,'$.message.parentId') FROM stream_events WHERE json_extract(payload,'$.message.id')=?")
+      .values(deeper.id)).toEqual([[root.id]]);
+    expect(createChannels(db).markRead(channelId, "reader", deeper.id)).toMatchObject({ unread: 0 });
   } finally {
     db.close();
   }

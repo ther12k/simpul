@@ -47,14 +47,18 @@ export function createModelBudget(db: Database, now: () => number, opts: BudgetO
   }).immediate;
 
   function settle(ownerId: string, hold: ReturnType<typeof reserve>, usage?: ModelUsage) {
-    // Every request has a prompt. A zero-input report is not a billable measurement.
-    if (!usage || !validTokens(usage.promptTokens) || usage.promptTokens === 0 ||
-      !validTokens(usage.completionTokens)) return;
-    const tokens = usage.promptTokens + usage.completionTokens;
-    const costMicros = cost(usage.promptTokens, usage.completionTokens);
-    db.query("UPDATE bot_daily_usage SET tokens=tokens+?,cost_micros=cost_micros+? WHERE owner_id=? AND day=?")
-      .run(tokens - hold.tokens, costMicros - hold.costMicros, ownerId, hold.day);
-    if (usage.promptTokens > hold.promptTokens || usage.completionTokens > hold.maxOutputTokens)
+    if (!usage) return;
+    const { promptTokens, completionTokens } = usage;
+    const overrun = (validTokens(promptTokens) && promptTokens > hold.promptTokens) ||
+      (validTokens(completionTokens) && completionTokens > hold.maxOutputTokens);
+    // A zero-input report cannot settle the reservation, but it can still report an overrun.
+    if (validTokens(promptTokens) && promptTokens > 0 && validTokens(completionTokens)) {
+      const tokens = promptTokens + completionTokens;
+      const costMicros = cost(promptTokens, completionTokens);
+      db.query("UPDATE bot_daily_usage SET tokens=tokens+?,cost_micros=cost_micros+? WHERE owner_id=? AND day=?")
+        .run(tokens - hold.tokens, costMicros - hold.costMicros, ownerId, hold.day);
+    }
+    if (overrun)
       throw new Error("model_budget_overrun");
   }
 

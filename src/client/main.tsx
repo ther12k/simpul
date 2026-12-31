@@ -9,6 +9,7 @@ import { ApprovalQueue, type Approval } from "./approvals";
 type User = { id: string; name: string; role: string };
 type Channel = { id: string; kind: string; name: string | null; topic: string | null; unread: number; myRole: string; unreadThreads: Record<number, number> };
 type Task = { id: string; channelId: string | null; title: string; assigneeId: string | null; status: string; dueAt: number | null; checklist: { id: string; title: string; done: boolean }[] };
+type TaskPage = { tasks: Task[]; nextCursor: string | null; total: number; myOpen: number };
 type Doc = { id: string; channelId: string; name: string; kind: string; mime: string; size: number; sha256: string; url?: string };
 type Message = { id: number; channelId: string; authorId: string; authorName: string; parentId: number | null; body: string; mentions: string[]; createdAt: number };
 
@@ -186,6 +187,57 @@ const mergeMessages = (first: Message[], second: Message[]) =>
 const initials = (name: string) => name.trim().split(/\s+/).slice(0, 2).map((part) => Array.from(part)[0] ?? "").join("").toUpperCase();
 const conversationKey = (channelId: string, parentId?: number) => `${channelId}/${parentId ?? ""}`;
 const nearBottom = (list: HTMLDivElement) => list.scrollHeight - list.scrollTop - list.clientHeight < 32;
+const emptyTaskPage: TaskPage = { tasks: [], nextCursor: null, total: 0, myOpen: 0 };
+
+function useTaskPages(get: typeof getJson, channelId?: string | null) {
+  const scope = useRef(channelId);
+  scope.current = channelId;
+  type Snapshot = { channelId: typeof channelId; page: TaskPage; pages: number; loading: boolean };
+  const latest = useRef<Snapshot | null>(null);
+  const [shown, setShown] = useState<Snapshot | null>(null);
+  const fetchTasks = useCallback(async (more: boolean) => {
+    const channel = scope.current;
+    if (DEMO || channel === null) return;
+    const previous = latest.current?.channelId === channel ? latest.current : null;
+    const cursor = more ? previous?.page.nextCursor : null;
+    if (more && (!cursor || previous?.loading)) return;
+    const request: Snapshot = {
+      channelId: channel, page: previous?.page ?? emptyTaskPage,
+      pages: (previous?.pages ?? 1) + (more ? 1 : 0), loading: true,
+    };
+    latest.current = request;
+    setShown(request);
+    const isCurrent = () => latest.current === request && scope.current === channel;
+    const fetchPage = (after?: string | null): Promise<TaskPage> => {
+      const params = new URLSearchParams({ limit: "50" });
+      if (channel !== undefined) params.set("channelId", channel);
+      if (after) params.set("cursor", after);
+      return get(`/api/tasks?${params}`);
+    };
+    const merge = (earlier: TaskPage, next: TaskPage): TaskPage => ({
+      ...next, tasks: [...new Map([...earlier.tasks, ...next.tasks].map((task) => [task.id, task])).values()],
+    });
+    let settled = { ...request, pages: previous?.pages ?? 1, loading: false };
+    try {
+      let page = await fetchPage(cursor);
+      if (more) page = merge(request.page, page);
+      // Rebuild the loaded window after changes so moved or removed tasks do not linger.
+      for (let i = 1; !more && i < request.pages && page.nextCursor && isCurrent(); i++) {
+        page = merge(page, await fetchPage(page.nextCursor));
+      }
+      settled = { ...request, page, loading: false };
+    } finally {
+      if (isCurrent()) {
+        latest.current = settled;
+        setShown(settled);
+      }
+    }
+  }, [get]);
+  const refresh = useCallback(() => fetchTasks(false), [fetchTasks]);
+  const loadMore = useCallback(() => fetchTasks(true), [fetchTasks]);
+  const current = shown?.channelId === channelId ? shown : null;
+  return { page: current?.page ?? emptyTaskPage, loading: current?.loading ?? false, refresh, loadMore };
+}
 
 function App() {
   const initialTheme = new URLSearchParams(location.search).get("theme") ?? localStorage.getItem("simpul-theme");
@@ -271,7 +323,11 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   const [memberRole, setMemberRole] = useState<"member" | "admin">("member");
   const [newName, setNewName] = useState(""); const [newKind, setNewKind] = useState("channel");
   const [approvals, setApprovals] = useState<Approval[]>(DEMO ? [{ id: "a1", action: "channel.delete", args: { channelId: "c2" }, requestedBy: "bot:u1", createdAt: Date.now(), expiresAt: Date.now() + 9e5, status: "pending" }] : []);
-  const [tasks, setTasks] = useState<Task[]>(DEMO ? [{ id: "t1", channelId: "c1", title: "Cek seal terakhir", assigneeId: "u2", status: "open", dueAt: null, checklist: [{ id: "i1", title: "Foto rear", done: true }, { id: "i2", title: "Lapor", done: false }] }] : []);
+  const [demoTasks, setDemoTasks] = useState<Task[]>(DEMO ? [{ id: "t1", channelId: "c1", title: "Cek seal terakhir", assigneeId: "u2", status: "open", dueAt: null, checklist: [{ id: "i1", title: "Foto rear", done: true }, { id: "i2", title: "Lapor", done: false }] }] : []);
+  const workspaceTasks = useTaskPages(get);
+  const linkedTasks = useTaskPages(get, activeId);
+  const { refresh: refreshTasks } = workspaceTasks;
+  const { refresh: refreshLinkedTasks } = linkedTasks;
   const [taskTitle, setTaskTitle] = useState("");
   const [docs, setDocs] = useState<Doc[]>(DEMO ? [{ id: "doc1", channelId: "c1", name: "seal-report.md", kind: "markdown", mime: "text/markdown", size: 128, sha256: "demo" }] : []);
   const [stageDoc, setStageDoc] = useState<Doc | null>(null);
@@ -288,7 +344,6 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   const docRequest = useRef(0);
   const threadRequest = useRef(0);
   const channelRequest = useRef(0);
-  const taskRequest = useRef(0);
   const approvalRequest = useRef(0);
   const readThrough = useRef(new Map<string, number>());
 
@@ -362,12 +417,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
     if (approvalRequest.current === id)
       setApprovals([...new Map([...pending.approvals, ...history.approvals].map((a: Approval) => [a.id, a] as const)).values()]);
   }, [get]);
-  const refreshTasks = useCallback(async () => {
-    if (DEMO) return;
-    const id = ++taskRequest.current;
-    const data = await get("/api/tasks");
-    if (taskRequest.current === id) setTasks(data.tasks);
-  }, [get]);
+  useEffect(() => { void refreshLinkedTasks().catch(report); }, [activeId, refreshLinkedTasks, report]);
   useEffect(() => {
     const expires = Math.min(...approvals.filter((a) => a.status === "pending").map((a) => a.expiresAt));
     if (DEMO || !Number.isFinite(expires)) return;
@@ -432,6 +482,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
           if (m.authorId !== user.id) refreshSoon(refreshChannels);
         } else if (ev.event === "task.changed") {
           refreshSoon(refreshTasks, true);
+          if (data.channelId && data.channelId === activeRef.current) refreshSoon(refreshLinkedTasks, true);
         } else if (ev.event === "approval.changed") {
           refreshSoon(refreshApprovals, true);
         } else if (ev.event === "doc.presented") {
@@ -457,7 +508,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
       stopped = true; sub?.close(); clearTimeout(toastTimer);
       for (const timer of refreshes.values()) clearTimeout(timer);
     };
-  }, [user.id, refreshChannels, refreshUsers, refreshTasks, refreshApprovals, refreshMembers, get, report]);
+  }, [user.id, refreshChannels, refreshUsers, refreshTasks, refreshLinkedTasks, refreshApprovals, refreshMembers, get, report]);
 
   const loadOlder = async () => {
     if (!activeId || !nextBefore) return;
@@ -479,7 +530,8 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   };
   const changeView = (next: View) => {
     setView(next); setSidebar(false); closeThread(); closeDoc(); setError(""); setTaskTitle("");
-    if (next === "tasks" || next === "linked-tasks") void refreshTasks().catch(report);
+    if (next === "tasks") void refreshTasks().catch(report);
+    if (next === "linked-tasks") void refreshLinkedTasks().catch(report);
     if (next === "approvals") void refreshApprovals().catch(report);
     if (next === "docs" && activeId) void refreshDocs(activeId).catch(report);
     if (next === "members" && activeId) void refreshMembers(activeId).catch(report);
@@ -571,20 +623,23 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
     try { await sendPost(`/api/approvals/${id}/${ok ? "approve" : "reject"}`, {}); }
     finally { await Promise.all([refreshApprovals(), refreshChannels()]); }
   };
+  const refreshTaskViews = (channelId: string | null) => Promise.all([
+    refreshTasks(), channelId && activeRef.current === channelId ? refreshLinkedTasks() : undefined,
+  ]);
   const createTask = async () => {
     if (!taskTitle.trim() || (view !== "tasks" && (view !== "linked-tasks" || !activeId))) return;
     const channelId = view === "linked-tasks" ? activeId : null;
-    if (DEMO) { setTasks((ts) => [...ts, { id: `t${Date.now()}`, channelId, title: taskTitle, assigneeId: user.id, status: "open", dueAt: null, checklist: [] }]); }
+    if (DEMO) { setDemoTasks((ts) => [...ts, { id: `t${Date.now()}`, channelId, title: taskTitle, assigneeId: user.id, status: "open", dueAt: null, checklist: [] }]); }
     else await sendPost("/api/tasks", { channelId, title: taskTitle, assigneeId: user.id });
     setTaskTitle((current) => current === taskTitle ? "" : current);
-    await refreshTasks();
+    await refreshTaskViews(channelId);
   };
   const patchTask = async (task: Task, patch: any) => {
-    if (DEMO) { setTasks((ts) => ts.map((x) => x.id === task.id ? { ...x, ...patch } : x)); return; }
+    if (DEMO) { setDemoTasks((ts) => ts.map((x) => x.id === task.id ? { ...x, ...patch } : x)); return; }
     const res = await fetch(`/api/tasks/${task.id}`, { method: "PATCH", credentials: "include", signal: lifetime.signal,
       headers: { "content-type": "application/json" }, body: JSON.stringify(patch) });
     if (!res.ok) throw new Error(`Task update failed (${res.status})`);
-    await refreshTasks();
+    await refreshTaskViews(task.channelId);
   };
   const openDm = async (other: User) => {
     if (DEMO) return;
@@ -629,8 +684,13 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   };
 
   const pending = approvals.filter((a) => a.status === "pending").length;
-  const channelTasks = activeId ? tasks.filter((tk) => tk.channelId === activeId) : [];
-  const myTasks = tasks.filter((tk) => tk.assigneeId === user.id && ["open", "doing"].includes(tk.status)).length;
+  const channelTasks = DEMO ? demoTasks.filter((tk) => tk.channelId === activeId) : linkedTasks.page.tasks;
+  const linkedCount = DEMO ? channelTasks.length : linkedTasks.page.total;
+  const myTasks = DEMO
+    ? demoTasks.filter((tk) => tk.assigneeId === user.id && ["open", "doing"].includes(tk.status)).length
+    : workspaceTasks.page.myOpen;
+  const taskFeed = view === "linked-tasks" ? linkedTasks : workspaceTasks;
+  const visibleTasks = view === "linked-tasks" ? channelTasks : DEMO ? demoTasks : workspaceTasks.page.tasks;
   const nameOf = (id: string) => users.find((u) => u.id === id)?.name ?? (id === user.id ? user.name : id === `bot:${user.id}` ? `${user.name}Bot` : "Unknown requester");
   const views = [["chat", "Chat", MessageCircle], ["tasks", "Tasks", ListChecks], ["approvals", "Approvals", ClipboardList],
     ["docs", "Docs", FileText], ["agent", "My Bot", BotIcon]] as const;
@@ -705,7 +765,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
         {active && <nav className="conversation-tabs" aria-label="Conversation views">
           <button aria-current={view === "chat" ? "page" : undefined} onClick={() => changeView("chat")}>Messages</button>
           <button onClick={() => changeView("docs")}>Files <span className="badge">{docs.length}</span></button>
-          <button aria-current={view === "linked-tasks" ? "page" : undefined} onClick={() => changeView("linked-tasks")}>Linked tasks <span className="badge">{channelTasks.length}</span></button>
+          <button aria-current={view === "linked-tasks" ? "page" : undefined} onClick={() => changeView("linked-tasks")}>Linked tasks <span className="badge">{linkedCount}</span></button>
         </nav>}</>}
         {error && <p className="notice" role="alert">{error}</p>}
         {view === "approvals" && <ApprovalQueue approvals={approvals} nameOf={nameOf} decide={decideApproval} />}
@@ -714,7 +774,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
         </div>}
         {(view === "tasks" || view === "linked-tasks") && <div className="panel settings-band">
           <h3>{view === "tasks" ? "Workspace tasks" : "Linked tasks"}</h3>
-          {(view === "tasks" ? tasks : channelTasks).map((tk) => (
+          {visibleTasks.map((tk) => (
             <div key={tk.id} className="task">
               <input type="checkbox" checked={tk.status === "done"} aria-label={`Complete ${tk.title}`}
                 onChange={(e) => act(() => patchTask(tk, { status: e.target.checked ? "done" : "open" }))} />
@@ -724,6 +784,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
               {view === "tasks" && <span className="meta">{tk.channelId ? channels.find((c) => c.id === tk.channelId)?.name ?? "Conversation" : "Unlinked"}</span>}
               <span className="meta">{tk.status}</span>
             </div>))}
+          {taskFeed.page.nextCursor && <button disabled={taskFeed.loading} onClick={() => act(taskFeed.loadMore)}>Load more tasks</button>}
           {(view === "tasks" || activeId) && <form className="fields" onSubmit={(e) => { e.preventDefault(); act(createTask); }}>
             <label>New task<input value={taskTitle} onChange={(e) => setTaskTitle(e.target.value)} required /></label>
             <div><button className="primary">Add task</button></div>

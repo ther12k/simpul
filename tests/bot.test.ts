@@ -326,6 +326,36 @@ describe("daily model budget", () => {
     db.close();
   });
 
+  test("mixed-zero provider usage blocks an overrun without releasing the reservation", async () => {
+    let reservedPrompt = 0;
+    const adapter = openAIAdapter({
+      baseUrl: "https://example.test/v1", model: "test", apiKey: "test",
+      fetchFn: Object.assign(async (_url: unknown, init?: RequestInit) => {
+        const { max_tokens, messages, tools } = JSON.parse(String(init?.body));
+        expect(max_tokens).toBe(16);
+        reservedPrompt = Buffer.byteLength(JSON.stringify({ messages, tools })) + 64;
+        return Response.json({
+          choices: [{ message: { content: "Must not be posted", tool_calls: [
+            { id: "late", function: { name: "task__create", arguments: '{"title":"Must not be created"}' } },
+          ] } }],
+          usage: { prompt_tokens: 0, completion_tokens: 17, total_tokens: 17 },
+        });
+      }, { preconnect: fetch.preconnect }),
+    });
+    const { bot, db, channels, channelId, botId } = setup(adapter, {
+      maxOutputTokens: 16, inputMicrosPerK: 1000, outputMicrosPerK: 2000,
+    });
+    const source = channels.postMessage({ channelId, authorId: "u1", body: "Budget", mentionUserIds: [botId] });
+    if ("error" in source) throw new Error(source.error);
+    expect(await bot.runJob(bot.enqueueForMessage(source.message)[0]!.jobId)).toEqual({
+      status: "failed", reason: "model_budget_overrun",
+    });
+    expect(db.query("SELECT tokens,cost_micros FROM bot_daily_usage").values()).toEqual([[reservedPrompt + 16, reservedPrompt + 32]]);
+    expect(db.query("SELECT COUNT(*) FROM messages").values()).toEqual([[1]]);
+    expect(db.query("SELECT id FROM tasks").all()).toEqual([]);
+    db.close();
+  });
+
   test.each(["daily_token_cap", "daily_cost_cap"])("stops the next model call at %s within the same job", async (reason) => {
     let calls = 0;
     const { db, channels, bot, channelId, botId } = setup({
