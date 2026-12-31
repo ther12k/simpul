@@ -3,6 +3,11 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { authHeaders, registerPasskey } from "./helpers/authenticator";
+import { createAuthority } from "../src/authority";
+import { migrateAuth } from "../src/auth";
+import { createChannels } from "../src/channels";
+import { createEventHub } from "../src/events";
+import { createTasks } from "../src/tasks";
 
 process.env.SIMPUL_INVITE_CODE = "test-invite";
 const { openDb } = await import("../src/db");
@@ -132,4 +137,51 @@ describe("slice 1b SSE stream_events", () => {
     expect((await post(`api/channels/${channelId}/messages`, rizky, { body: "after logout" })).status).toBe(201);
     expect(await received).not.toContain("after logout");
   });
+});
+
+test("work invalidations hide contents, respect recipients on live and replay, and never fan out rolled-back changes", async () => {
+  const local = openDb(":memory:");
+  migrateAuth(local);
+  local.exec("INSERT INTO users VALUES ('owner','Owner','admin',0),('peer','Peer','member',0),('other','Other','member',0)");
+  const hub = createEventHub(local);
+  const authority = createAuthority(local, { hub });
+  const tasks = createTasks(local, authority, { hub });
+  const channels = createChannels(local, hub);
+  const created = channels.createChannel({ kind: "channel", name: "private", creatorId: "owner", memberIds: ["peer"] });
+  if ("error" in created) throw new Error(created.error);
+  const channelId = created.channel.id;
+  const cursor = hub.latestId();
+  const owner: string[] = [], peer: string[] = [], other: string[] = [];
+  hub.subscribe("owner", (e) => owner.push(e.type));
+  hub.subscribe("peer", (e) => peer.push(e.type));
+  hub.subscribe("other", (e) => other.push(e.type));
+
+  expect(() => local.transaction(() => {
+    tasks.createTask({ actorId: "owner", channelId, title: "rolled back" });
+    throw new Error("rollback");
+  })()).toThrow("rollback");
+  await Promise.resolve();
+  expect(owner).toEqual([]);
+
+  expect(tasks.createTask({ actorId: "owner", channelId, title: "channel secret" })).toHaveProperty("task");
+  const personal = tasks.createTask({ actorId: "owner", assigneeId: "other", title: "personal secret" });
+  if ("error" in personal) throw new Error(personal.error);
+  const approval = authority.requestApproval({
+    action: "channel.delete", args: { channelId, privateNote: "approval secret" },
+    requestedBy: "bot:owner", approverId: "owner", channelId,
+  });
+  expect(authority.reject(approval.id, "owner")).toHaveProperty("approval.status", "rejected");
+  await Promise.resolve();
+  expect(owner).toEqual(["task.changed", "task.changed", "approval.changed", "approval.changed"]);
+  expect(peer).toEqual(["task.changed"]);
+  expect(other).toEqual(["task.changed"]);
+  for (const user of ["owner", "peer", "other"])
+    expect(hub.replay(user, cursor).map((e) => e.payload)).toEqual((user === "owner" ? owner : peer).map(() => ({})));
+  channels.removeMemberAsSystem(channelId, "peer");
+  expect(hub.replay("peer", cursor)).toEqual([]);
+  expect(tasks.updateTask("owner", personal.task.id, { assigneeId: "peer" })).toHaveProperty("task");
+  await Promise.resolve();
+  expect(peer).toEqual(["task.changed", "task.changed"]);
+  expect(other).toEqual(["task.changed", "task.changed"]); // revoke old assignee's cached row
+  local.close();
 });

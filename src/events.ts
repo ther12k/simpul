@@ -9,7 +9,8 @@ import type { Database } from "bun:sqlite";
 
 export type StreamEvent = {
   id: number;
-  type: "message.created" | "mention" | "channel.created" | "channel.member_added" | "doc.presented" | "doc.uploaded";
+  type: "message.created" | "mention" | "channel.created" | "channel.member_added" | "doc.presented" | "doc.uploaded" |
+    "task.changed" | "approval.changed";
   channelId: string | null;
   actorId: string;
   targetUserId: string | null;
@@ -101,7 +102,25 @@ export function createEventHub(db: Database) {
     }
   }
 
-  return { replay, latestId, subscribe, publish, canSee, subscriberCount: () => subscribers.size };
+  const invalidations = new Set<number>();
+  /** Record with the mutation; wake readers only after the outer transaction unwinds. */
+  function invalidate(input: {
+    type: "task.changed" | "approval.changed"; actorId: string;
+    channelId?: string | null; targetUserId?: string | null;
+  }) {
+    const { id } = recordEvent(db, { ...input, payload: {} });
+    if (invalidations.size === 0) queueMicrotask(() => {
+      const committed = [...invalidations];
+      invalidations.clear();
+      for (const id of committed) {
+        const row = db.query("SELECT * FROM stream_events WHERE id=? AND type IN ('task.changed','approval.changed')").get(id);
+        if (row) publish([rowToEvent(row)]);
+      }
+    });
+    invalidations.add(id);
+  }
+
+  return { replay, latestId, subscribe, publish, invalidate, canSee, subscriberCount: () => subscribers.size };
 }
 
 export type EventHub = ReturnType<typeof createEventHub>;

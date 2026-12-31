@@ -71,7 +71,7 @@ export function migrateChannels(db: Database): void {
 }
 
 const channelRow = (r: any): Channel => ({
-  id: r.id, kind: r.kind, name: r.name, topic: r.topic,
+  id: r.id, kind: r.kind, name: r.display_name, topic: r.topic,
   createdBy: r.created_by, createdAt: r.created_at, myRole: r.my_role, unread: r.unread ?? 0,
 });
 
@@ -87,23 +87,20 @@ export function createChannels(db: Database, hub?: EventHub) {
     db.query("SELECT id, kind FROM channels WHERE id = ?").get(channelId) as
       { id: string; kind: ChannelKind } | null;
 
-  const getChannel = (channelId: string, userId: string): Channel | null => {
-    const row = db.query(`
-      SELECT c.*, m.role AS my_role,
+  const channelSelect = `SELECT c.*, m.role AS my_role,
+        CASE WHEN c.kind = 'dm' THEN (SELECT u.name FROM channel_members peer
+          JOIN users u ON u.id = peer.user_id WHERE peer.channel_id = c.id AND peer.user_id != m.user_id
+          LIMIT 1) ELSE c.name END AS display_name,
         (SELECT COUNT(*) FROM messages msg WHERE msg.channel_id = c.id
-           AND msg.id > m.last_read_message_id AND msg.author_id != ?) AS unread
-      FROM channels c JOIN channel_members m ON m.channel_id = c.id AND m.user_id = ?
-      WHERE c.id = ?`).get(userId, userId, channelId) as any;
+           AND msg.id > m.last_read_message_id AND msg.author_id != m.user_id) AS unread
+      FROM channels c JOIN channel_members m ON m.channel_id = c.id AND m.user_id = ?`;
+  const getChannel = (channelId: string, userId: string): Channel | null => {
+    const row = db.query(`${channelSelect} WHERE c.id = ?`).get(userId, channelId) as any;
     return row ? channelRow(row) : null;
   };
 
   const listChannels = (userId: string): Channel[] =>
-    (db.query(`
-      SELECT c.*, m.role AS my_role,
-        (SELECT COUNT(*) FROM messages msg WHERE msg.channel_id = c.id
-           AND msg.id > m.last_read_message_id AND msg.author_id != ?) AS unread
-      FROM channels c JOIN channel_members m ON m.channel_id = c.id AND m.user_id = ?
-      ORDER BY c.created_at, c.id`).all(userId, userId) as any[]).map(channelRow);
+    (db.query(`${channelSelect} ORDER BY c.created_at, c.id`).all(userId) as any[]).map(channelRow);
 
   const members = (channelId: string) =>
     (db.query(`
@@ -136,7 +133,8 @@ export function createChannels(db: Database, hub?: EventHub) {
         }
       })();
       const channel = getChannel(id, input.creatorId)!;
-      hub?.publish([recordEvent(db, { type: "channel.created", channelId: id, actorId: input.creatorId, payload: { channel } })]);
+      hub?.publish([recordEvent(db, { type: "channel.created", channelId: id, actorId: input.creatorId,
+        payload: { channel: { ...channel, name: null } } })]);
       return { channel, created: true };
     }
     if (!input.name?.trim()) return { error: "name required for channel/workgroup", status: 422 };

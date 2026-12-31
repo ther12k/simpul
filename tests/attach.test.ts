@@ -71,7 +71,7 @@ describe("slice5 attach", () => {
     expect(decryptSecret(row.key_enc, env)).toBe("sk-test-123");
     // Adapter uses decrypted key against mock.
     const reply = await attach.adapterFor("u1")!.chat(
-      { system: "s", user: "ping", tools: [], signal: AbortSignal.timeout(5000) });
+      { system: "s", user: "ping", tools: [], maxOutputTokens: 64, signal: AbortSignal.timeout(5000) });
     expect(reply.content).toBe("pong");
     // Back to Luna default clears key.
     expect(attach.useLuna("u1").config).toMatchObject({ kind: "luna", hasKey: false });
@@ -167,7 +167,7 @@ describe("slice5 attach", () => {
     if ("error" in tested) throw new Error(tested.error);
     expect(attach.saveByok("u1", { ...cfg, testId: tested.testId })).toHaveProperty("config.kind", "byok");
     addresses = ["127.0.0.1"];
-    await expect(attach.adapterFor("u1")!.chat({ user: "test", system: "test", tools: [], signal: AbortSignal.timeout(1000) }))
+    await expect(attach.adapterFor("u1")!.chat({ user: "test", system: "test", tools: [], maxOutputTokens: 64, signal: AbortSignal.timeout(1000) }))
       .rejects.toThrow("private");
     expect(requests).toBe(1);
     expect("error" in await assertSafeBaseUrl("http://api.example.com/v1",

@@ -89,8 +89,8 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
   const auth = createAuth(db);
   const hub = createEventHub(db);
   const channels = createChannels(db, hub);
-  const authority = createAuthority(db);
-  const tasks = createTasks(db, authority);
+  const authority = createAuthority(db, { hub });
+  const tasks = createTasks(db, authority, { hub });
   const docs = createDocs(db, hub, authority);
   const attach = createAttach(db, channels, authority, attachOpts);
   const bot = createBot(db, channels, { ...botOpts, authority, tasks, docs,
@@ -448,7 +448,7 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
     "/api/approvals": {
       GET: route({
         before: [sessions.guard()],
-        query: z.object({ status: z.enum(["pending", "consumed", "rejected", "expired", "failed"]).optional() }),
+        query: z.object({ status: z.enum(["pending", "consumed", "rejected", "expired", "failed", "history"]).optional() }),
         handler: (ctx) => json(200, { approvals: authority.listApprovals(ctx.session!.data.userId, ctx.query.status ?? "pending") }),
       }),
     },

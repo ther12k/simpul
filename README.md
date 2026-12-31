@@ -64,6 +64,19 @@ bootstrap again. No email/password recovery by design in phase 1.
   debounce for two seconds; at most three runs compete for durable leases,
   with one run per bot. Expired leases retry only before a write starts.
   Jobs interrupted after a write are audited and not automatically replayed.
+- Each Luna or BYOK run shares its owner's UTC daily budget, including every
+  model call after a tool result. Set `SIMPUL_BOT_DAILY_TOKEN_CAP` (default
+  1,000,000 tokens), `SIMPUL_BOT_DAILY_COST_MICROS` (default 10,000,000
+  micro-USD, or $10), and `SIMPUL_BOT_MAX_OUTPUT_TOKENS` (default 1,024 per
+  call). `SIMPUL_BOT_DAILY_CAP` still limits jobs separately.
+- Budget costs use operator-configured rates, not provider billing:
+  `SIMPUL_BOT_INPUT_MICROS_PER_K` and `SIMPUL_BOT_OUTPUT_MICROS_PER_K`
+  default to 5,000 and 20,000 micro-USD per 1,000 tokens. Set both rates
+  at or above the most expensive enabled model, including BYOK. Calls without
+  reliable usage, including timeouts, keep their conservative reservation.
+- Document tools send metadata and taint-wrapped text, never signed viewer
+  links. Signed links pasted into a prompt or document are removed before a
+  model call.
 
 ## Runbook
 - Run: `bun install && bun run build:client && bun run dev` (env: SIMPUL_DB, SIMPUL_FILES_DIR, SIMPUL_LUNA_*)

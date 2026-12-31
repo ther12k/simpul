@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import type { EventHub } from "./events";
 
 /** Slice 3: deny-default authority + approval tiers.
  * Every action is catalogued with a tier; unknown action = deny.
@@ -80,7 +81,7 @@ export type Decision =
   | { allow: true; tier: Tier; needsApproval: boolean }
   | { allow: false; tier: Tier | null; reason: string };
 
-export function createAuthority(db: Database, opts: { now?: () => number } = {}) {
+export function createAuthority(db: Database, opts: { now?: () => number; hub?: EventHub } = {}) {
   migrateAuthority(db);
   const now = opts.now ?? Date.now;
   const audit = (actorId: string, ownerId: string | null, action: string, target?: string, detail?: unknown) =>
@@ -154,10 +155,12 @@ export function createAuthority(db: Database, opts: { now?: () => number } = {})
 
   // ---- approvals: exact args, consume-once, 15 min ----
   const APPROVAL_TTL_MS = 15 * 60_000;
-  function requestApproval(input: {
+  const invalidate = (actorId: string, targetUserId: string) =>
+    opts.hub?.invalidate({ type: "approval.changed", actorId, targetUserId });
+  const requestApproval = db.transaction((input: {
     action: string; args: Record<string, unknown>; requestedBy: string;
     approverId: string; channelId?: string | null; suggested?: boolean;
-  }) {
+  }) => {
     if (tierOf(input.action) === null) throw new Error(`Unknown action ${input.action}`);
     if (!input.suggested && tierOf(input.action) !== 3) throw new Error("Only Tier3 actions need approval");
     const id = crypto.randomUUID();
@@ -169,26 +172,31 @@ export function createAuthority(db: Database, opts: { now?: () => number } = {})
         input.approverId, input.channelId ?? null, now(), now() + APPROVAL_TTL_MS);
     audit(input.requestedBy, input.approverId, "approval.requested", id,
       { action: input.action, args: input.args });
+    invalidate(input.requestedBy, input.approverId);
     return getApproval(id)!;
-  }
+  }).immediate;
+  const approvalSelect = `SELECT a.*, u.name AS requester_name FROM approval_requests a
+    LEFT JOIN users u ON u.id=a.requested_by`;
   const getApproval = (id: string) => {
-    const r = db.query("SELECT * FROM approval_requests WHERE id=?").get(id) as any;
+    const r = db.query(`${approvalSelect} WHERE a.id=?`).get(id) as any;
     return r ? approvalRow(r) : null;
   };
   const approvalRow = (r: any) => ({
     id: r.id, action: r.action, args: JSON.parse(r.args_json), argsHash: r.args_hash,
-    requestedBy: r.requested_by, approverId: r.approver_id, channelId: r.channel_id,
+    requestedBy: r.requested_by, requestedByName: r.requester_name, approverId: r.approver_id, channelId: r.channel_id,
     status: r.status as string, createdAt: r.created_at, expiresAt: r.expires_at,
     decidedBy: r.decided_by, decidedAt: r.decided_at, consumedAt: r.consumed_at,
     result: r.result_json ? JSON.parse(r.result_json) : null,
   });
-  function listApprovals(approverId: string, status = "pending") {
+  const listApprovals = db.transaction((approverId: string, status = "pending") => {
     // Lazy-expire so cards never show stale pending.
-    db.query("UPDATE approval_requests SET status='expired' WHERE status='pending' AND expires_at<=?")
-      .run(now());
-    return (db.query(`SELECT * FROM approval_requests WHERE approver_id=? AND status=?
-      ORDER BY created_at DESC LIMIT 100`).all(approverId, status) as any[]).map(approvalRow);
-  }
+    const expired = db.query("UPDATE approval_requests SET status='expired' WHERE status='pending' AND approver_id=? AND expires_at<=?")
+      .run(approverId, now());
+    if (expired.changes) invalidate(approverId, approverId);
+    return (db.query(`${approvalSelect} WHERE approver_id=?
+      ${status === "history" ? "AND status!='pending'" : "AND status=?"}
+      ORDER BY a.created_at DESC LIMIT 100`).all(approverId, ...(status === "history" ? [] : [status])) as any[]).map(approvalRow);
+  }).immediate;
   /** Approve + execute stored exact args, consuming the approval once.
    * execute receives parsed stored args only — caller args are never trusted. */
   const approve = db.transaction((id: string, approverId: string,
@@ -203,6 +211,7 @@ export function createAuthority(db: Database, opts: { now?: () => number } = {})
     if (now() >= r.expires_at) {
       db.query("UPDATE approval_requests SET status='expired' WHERE id=? AND status='pending'").run(id);
       audit(approverId, r.approver_id, "approval.expired", id);
+      invalidate(approverId, approverId);
       return { error: "Approval expired", status: 410 };
     }
     const args = JSON.parse(r.args_json);
@@ -212,6 +221,7 @@ export function createAuthority(db: Database, opts: { now?: () => number } = {})
       db.query("UPDATE approval_requests SET status='failed',decided_by=?,decided_at=?,result_json=? WHERE id=?")
         .run(approverId, now(), JSON.stringify({ error: reason }), id);
       audit(r.requested_by, approverId, "approval.denied", id, { action: r.action, reason });
+      invalidate(approverId, approverId);
       return { error: reason, status: 403 };
     };
     const approver = principal(approverId);
@@ -252,6 +262,7 @@ export function createAuthority(db: Database, opts: { now?: () => number } = {})
       WHERE id=? AND status='pending' AND expires_at>?`)
       .run(approverId, now(), now(), id, now());
     if (!claimed.changes) return { error: "Approval expired", status: 410 };
+    invalidate(approverId, approverId);
     try {
       return db.transaction(() => {
         const result = execute(r.action, args, actorId);
@@ -275,11 +286,13 @@ export function createAuthority(db: Database, opts: { now?: () => number } = {})
     if (r.status !== "pending") return { error: `Approval already ${r.status}`, status: 409 };
     if (now() >= r.expires_at) {
       db.query("UPDATE approval_requests SET status='expired' WHERE id=?").run(id);
+      invalidate(approverId, approverId);
       return { error: "Approval expired", status: 410 };
     }
     db.query("UPDATE approval_requests SET status='rejected',decided_by=?,decided_at=? WHERE id=? AND status='pending'")
       .run(approverId, now(), id);
     audit(r.requested_by, approverId, "approval.rejected", id, { action: r.action });
+    invalidate(approverId, approverId);
     return { approval: getApproval(id)! };
   }).immediate;
 

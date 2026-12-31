@@ -2,12 +2,12 @@ import { createRoot } from "react-dom/client";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { subscribeSse, passkeyRegistrationOptions, passkeyRegistrationResponse, passkeyAuthenticationOptions, passkeyAuthenticationResponse } from "lugas/client";
 import { createSimpulTree } from "./api";
-import { LogOut, Search, Users, X } from "lucide-react";
+import { Bot as BotIcon, ClipboardList, FileText, Hash, LayoutGrid, ListChecks, LogOut, MessageCircle, PanelRight, Search, Send, Share2, UserRound, Users, X } from "lucide-react";
 import { AgentControls } from "./agent";
+import { ApprovalQueue, type Approval } from "./approvals";
 
 type User = { id: string; name: string; role: string };
 type Channel = { id: string; kind: string; name: string | null; topic: string | null; unread: number; myRole: string };
-type Approval = { id: string; action: string; args: any; requestedBy: string; expiresAt: number; status: string };
 type Task = { id: string; channelId: string | null; title: string; assigneeId: string | null; status: string; dueAt: number | null; checklist: { id: string; title: string; done: boolean }[] };
 type Doc = { id: string; channelId: string; name: string; kind: string; mime: string; size: number; sha256: string; url?: string };
 type Message = { id: number; channelId: string; authorId: string; authorName: string; parentId: number | null; body: string; mentions: string[]; createdAt: number };
@@ -48,23 +48,22 @@ const css = `
 button{cursor:pointer;border:1px solid var(--line);background:var(--panel2);color:var(--text);border-radius:8px;padding:7px 12px}
 button.primary{background:var(--accent);color:var(--on-accent);border-color:transparent;font-weight:600}
 input,select,textarea{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:9px 11px;font:inherit}
-.layout{display:grid;grid-template-columns:280px 1fr;height:100dvh}
-.layout.with-thread{grid-template-columns:280px 1fr 340px}
+.layout{display:grid;grid-template-columns:62px 226px minmax(0,1fr);grid-template-rows:60px minmax(0,1fr);height:100dvh}
+.layout.with-thread{grid-template-columns:62px 226px minmax(0,1fr) 310px}
 .side{background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
-.side h1{font-size:20px;margin:0}.brand{display:flex;justify-content:space-between;align-items:center;padding:16px;border-bottom:1px solid var(--line)}
+.side h1{font-size:17px;margin:0}.brand{display:flex;gap:8px;align-items:center;padding:16px;border-bottom:1px solid var(--line)}
 .list{overflow:auto;padding:10px;flex:1}.group{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.08em;margin:14px 8px 6px}
 .chan{display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;border:0;background:transparent;padding:9px 10px;border-radius:8px;color:var(--text)}
 .chan:hover{background:var(--panel2)}.chan.active{background:var(--panel2);font-weight:600}
 .badge{background:var(--accent);color:var(--on-accent);border-radius:999px;min-width:20px;text-align:center;font-size:11px;padding:1px 6px;font-weight:700}
-.main{display:flex;flex-direction:column;min-width:0;min-height:0}
+.main{display:flex;flex-direction:column;min-width:0;min-height:0;grid-area:2/3}
 .head{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:10px}
 .head h2{margin:0;font-size:17px}.topic{color:var(--muted);font-size:13px}
 .msgs{flex:1;overflow:auto;padding:18px;display:flex;flex-direction:column;gap:14px}
-.msg{max-width:720px}.msg .who{font-weight:600;font-size:13px}.msg .when{color:var(--muted);font-size:11px;margin-left:8px}
-.msg .body{background:var(--bubble);border:1px solid var(--line);border-radius:12px;padding:9px 12px;margin-top:4px;white-space:pre-wrap;word-break:break-word}
-.msg.mine{align-self:flex-end}.msg.mine .body{background:var(--mine)}
+.msg{max-width:720px;display:grid;grid-template-columns:34px minmax(0,1fr);gap:10px}.msg .who{font-weight:600;font-size:13px}.msg .when{color:var(--muted);font-size:11px;margin-left:8px}
+.msg .body{color:var(--text);margin-top:3px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px}
 .msg .acts{margin-top:4px}.msg .acts button{padding:2px 8px;font-size:12px}
-.composer{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line)}.composer textarea{flex:1;resize:none;height:44px}
+.composer{display:flex;align-items:center;gap:8px;padding:8px;margin:0 16px 14px;background:var(--panel2);border:1px solid var(--line);border-radius:8px}.composer textarea{flex:1;resize:vertical;height:46px;min-height:46px;max-height:32vh;background:transparent;border:0}
 .stage{border-left:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;min-height:0}.stage .view{flex:1;overflow:auto;padding:14px}.stage iframe{width:100%;height:100%;min-height:60vh;border:0;background:#fff}.stage img{max-width:100%}.stage pre{white-space:pre-wrap;word-break:break-word;font-size:13px}.stage table{border-collapse:collapse;font-size:13px}.stage td,.stage th{border:1px solid var(--line);padding:5px 8px}.banner{display:flex;justify-content:space-between;gap:10px;align-items:center}
 .thread{border-left:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;min-height:0}
 .card{border:1px solid var(--line);background:var(--panel);border-radius:12px;padding:12px;margin:10px 18px}
@@ -73,7 +72,7 @@ input,select,textarea{background:var(--panel);color:var(--text);border:1px solid
 .bottomnav{display:none}.toast{position:fixed;top:14px;right:14px;background:var(--accent);color:var(--on-accent);padding:10px 14px;border-radius:10px;font-weight:600;z-index:9}
 .auth{max-width:360px;margin:12vh auto;padding:28px;background:var(--panel);border:1px solid var(--line);border-radius:16px;display:grid;gap:10px}
 @media(max-width:760px){
- .layout,.layout.with-thread{grid-template-columns:1fr;padding-bottom:58px}
+ .layout,.layout.with-thread{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);padding-bottom:58px}
  .side{display:none}.side.mobile-open{display:flex;position:fixed;inset:0 0 58px 0;z-index:5}
  .thread,.stage{position:fixed;inset:0 0 58px 0;z-index:6}
  .bottomnav{display:flex;position:fixed;left:0;right:0;bottom:0;height:58px;background:var(--panel);border-top:1px solid var(--line);z-index:7}
@@ -87,7 +86,6 @@ input,select,textarea{background:var(--panel);color:var(--text);border:1px solid
 body{font-size:15px;line-height:1.45;-webkit-font-smoothing:antialiased}
 .brand h1,.head h2,.group{letter-spacing:0}
 .chan{padding:10px 12px;border-radius:10px}.chan.active{box-shadow:inset 2px 0 0 var(--accent)}
-.msg .body{border-radius:14px;padding:10px 14px}.msg.mine .body{border-bottom-right-radius:4px}.msg:not(.mine) .body{border-bottom-left-radius:4px}
 .card{border-radius:14px;box-shadow:0 1px 3px rgba(0,0,0,.18)}
 .card[role=alert]{border-color:var(--accent)}
 .composer textarea{border-radius:12px;padding:11px 13px}
@@ -104,22 +102,86 @@ button.primary:hover{opacity:.88;background:var(--accent)}
 .settings-band label,.fields label{display:block}.settings-band input[type=checkbox]{margin-right:6px}
 .fields{display:grid;gap:8px;margin-top:10px;max-width:480px}.fields label :is(input:not([type=checkbox]),select){display:block;width:100%}
 .fields fieldset{margin:0;min-width:0;border:1px solid var(--line);border-radius:8px}
-.actions,.view-tabs{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.view-tabs{padding:8px 18px;border-bottom:1px solid var(--line)}
-.view-tabs button[aria-pressed=true]{background:var(--accent);color:var(--on-accent)}
+.actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .panel{overflow:auto;flex:1;overscroll-behavior:contain}.icon{display:inline-grid;place-items:center;width:34px;height:34px;padding:0}
 .notice{margin:0;padding:8px 16px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
-.archive{align-self:center}.msg.context .body{font-style:italic}
+.archive{align-self:center}
 .task{justify-content:space-between;flex-wrap:wrap}.side,.stage,.thread{overscroll-behavior:contain}
 button:disabled{opacity:.5;cursor:default}.toast{max-width:calc(100vw - 28px)}
-@media(max-width:760px){.view-tabs{display:none}.settings-band{padding:12px 14px}.bottomnav button{padding:0 4px}.toast{top:auto;bottom:64px}}
+.rail{grid-area:1/1/3/2;background:var(--bg);border-right:1px solid var(--line);display:flex;flex-direction:column;align-items:center;gap:6px;padding:10px 0;overflow:auto}
+.rail-button{position:relative;width:40px;height:40px;flex:none;display:grid;place-items:center;padding:0;background:transparent;border-color:transparent;color:var(--muted)}
+.rail-button[aria-pressed=true],.rail-button:hover{background:var(--panel2);color:var(--text)}
+.rail-button.rail-home{background:var(--accent);color:var(--on-accent);margin-bottom:8px}
+.rail-count{position:absolute;top:1px;right:1px;font-size:10px;padding:0 4px;border-radius:8px;background:var(--attention);color:var(--on-attention)}
+.side{grid-area:1/2/3/3}
+.workspace-bar{grid-area:1/3/2/-1;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:0 18px;background:var(--panel);border-bottom:1px solid var(--line);color:var(--muted);font-size:13px;min-width:0}
+.workspace-bar>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.workspace-bar strong{color:var(--text)}.workspace-bar span span{padding:0 5px}
+.eyebrow{color:var(--muted);font-weight:700;font-size:11px;text-transform:uppercase}
+.brand .eyebrow{border:1px solid var(--line);border-radius:6px;padding:2px 6px}
+.chan{gap:6px;padding:7px 8px}.channel-label{display:flex;align-items:center;gap:7px;min-width:0}.channel-label svg,.icon{flex:none}
+.chan .badge,.conversation-tabs .badge{background:var(--panel2);color:var(--text)}.chan.active .badge{background:var(--accent);color:var(--on-accent)}
+.list details summary{cursor:pointer;display:list-item;margin-left:5px;color:var(--muted);font-size:13px}
+.profile{display:grid;gap:8px;padding:10px 12px;border-top:1px solid var(--line);font-size:13px}
+.profile-user{display:flex;align-items:center;gap:8px;min-width:0;overflow-wrap:anywhere}
+.profile-user>div{flex:1}.profile-user .topic{display:block;text-transform:capitalize}
+.profile .seg{justify-self:start}
+.avatar{width:32px;height:32px;flex:none;border-radius:50%;background:var(--panel2);border:1px solid var(--line);color:var(--text);display:grid;place-items:center;font-size:11px;font-weight:700}
+.conversation-head,.conversation-tabs{background:var(--panel)}
+.conversation-tabs,.context-tabs{display:flex;align-items:center;gap:6px;padding:0 14px;border-bottom:1px solid var(--line)}
+.conversation-tabs button,.context-tabs button{background:transparent;border-color:transparent;color:var(--muted);font-size:12px}
+.conversation-tabs button[aria-current]{color:var(--text);border-bottom-color:var(--accent);border-radius:0}
+.context-tabs{padding:5px;gap:2px}.context-tabs button{flex:1;padding:6px 3px}
+.context-tabs button[aria-pressed=true],.approval-filters button[aria-pressed=true],.approval-row[aria-pressed=true]{color:var(--text);background:var(--panel2);border-color:var(--muted)}
+.thread,.stage{grid-area:2/4;min-width:0}.thread .msgs h3{margin:0;font-size:13px}.thread .msgs p{margin:0}
+.thread .msg .body{font-size:13px}.acts button,.thread .settings-band button{display:inline-flex;align-items:center;gap:6px}
+.thread .settings-band .chan{display:flex}
+.stage .view{min-height:0}.stage iframe{min-height:0}
+.stage-footer{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:10px;border-top:1px solid var(--line)}
+.stage a{color:var(--text)}
+.mobile-search{display:none}
+.main h2{margin:0}
+.approval-queue{padding:18px 22px;min-width:0}
+.layout,.bottomnav{--attention:#e8bb75;--on-attention:#241604;--decision-green:#8cc6ae;--decision-red:#e9a4b2}
+[data-theme=light] .layout{--decision-green:#26614b;--decision-red:#a12848}
+.approval-heading h2{font-size:24px}
+.approval-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:12px 0}
+.approval-summary>div{display:grid;grid-template-columns:1fr auto;align-items:center;gap:1px 7px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;overflow-wrap:anywhere}
+.approval-summary dt{font-size:12px;color:var(--muted)}.approval-summary dd{margin:0;font-weight:700;font-size:22px}
+.approval-summary svg{grid-area:1/2/3/3;padding:7px}
+.approval-status{background:var(--panel2);border-radius:6px;font-size:11px;font-weight:700;padding:3px 6px;white-space:nowrap;justify-self:start}
+.approval-status.pending{color:var(--on-attention);background:var(--attention)}.approval-status.consumed{color:var(--decision-green)}.approval-status.rejected,.approval-status.failed{color:var(--decision-red)}
+.approval-filters{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:12px}.approval-filters button{font-size:12px;color:var(--muted)}
+.approval-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:12px;align-items:start}
+.approval-list,.approval-detail{border:1px solid var(--line);border-radius:8px;background:var(--panel);min-width:0;overflow:hidden;overflow-wrap:anywhere}
+.approval-list h3,.approval-list p{margin:0;padding:10px 12px;font-size:13px}
+.approval-list h3{border-bottom:1px solid var(--line)}
+.approval-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:6px;width:calc(100% - 16px);margin:8px;padding:9px;text-align:left;background:transparent}
+.approval-row>span:not(.approval-status){font-size:11px;color:var(--muted)}.approval-row>span:last-child{text-align:right}
+.approval-detail header,.approval-detail footer{display:flex;justify-content:space-between;align-items:start;flex-wrap:wrap;gap:8px;padding:13px 15px}
+.approval-detail header h3{margin:2px 0 0;font-size:17px}.approval-detail header p{margin:0;flex-basis:100%}
+.approval-args{padding:12px 15px;border-block:1px solid var(--line)}
+.approval-args h4{margin:0;font-size:13px}.approval-args pre{font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:0}
+.approval-detail footer{align-items:center}
+@media(761px <= width <= 1030px){
+ .layout.with-thread{grid-template-columns:62px 204px minmax(0,1fr) 260px}
+ .layout:not(.with-thread){grid-template-columns:62px 204px minmax(0,1fr)}
+}
+@media(max-width:760px){
+ .main{grid-area:1/1}.rail,.workspace-bar{display:none}.mobile-search{display:inline-grid}
+ .side,.stage,.thread{grid-area:auto}.approval-queue{padding:12px}
+ .settings-band{padding:12px 14px}.bottomnav button{position:relative;padding:0 2px;font-size:12px}.toast{top:auto;bottom:64px}
+ .approval-grid{grid-template-columns:1fr}
+ .approval-summary>div{grid-template-columns:1fr;grid-template-rows:minmax(34px,auto) auto;padding:7px}.approval-summary svg{display:none}
+}
 `;
 
 type Theme = "dark" | "light" | "system";
-type View = "chat" | "tasks" | "docs" | "agent" | "search" | "members";
+type View = "chat" | "tasks" | "approvals" | "docs" | "agent" | "search" | "members";
+type ContextTab = "thread" | "context" | "bot";
 type Member = Pick<User, "id" | "name" | "role">;
 const mergeMessages = (first: Message[], second: Message[]) =>
   [...new Map([...first, ...second].map((message) => [message.id, message])).values()].sort((a, b) => a.id - b.id);
+const initials = (name: string) => name.trim().split(/\s+/).slice(0, 2).map((part) => Array.from(part)[0] ?? "").join("").toUpperCase();
 
 function App() {
   const initialTheme = new URLSearchParams(location.search).get("theme") ?? localStorage.getItem("simpul-theme");
@@ -187,6 +249,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   const [threadDraft, setThreadDraft] = useState("");
   const [sidebar, setSidebar] = useState(false);
   const [view, setView] = useState<View>("chat");
+  const [contextTab, setContextTab] = useState<ContextTab | null>(DEMO && innerWidth > 760 ? "thread" : null);
   const [nextBefore, setNextBefore] = useState<number | null>(null);
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<Message[] | null>(null);
@@ -194,7 +257,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   const [memberId, setMemberId] = useState("");
   const [memberRole, setMemberRole] = useState<"member" | "admin">("member");
   const [newName, setNewName] = useState(""); const [newKind, setNewKind] = useState("channel");
-  const [approvals, setApprovals] = useState<Approval[]>(DEMO ? [{ id: "a1", action: "channel.delete", args: { channelId: "c2" }, requestedBy: "bot:u1", expiresAt: Date.now() + 9e5, status: "pending" }] : []);
+  const [approvals, setApprovals] = useState<Approval[]>(DEMO ? [{ id: "a1", action: "channel.delete", args: { channelId: "c2" }, requestedBy: "bot:u1", createdAt: Date.now(), expiresAt: Date.now() + 9e5, status: "pending" }] : []);
   const [tasks, setTasks] = useState<Task[]>(DEMO ? [{ id: "t1", channelId: "c1", title: "Cek seal terakhir", assigneeId: "u2", status: "open", dueAt: null, checklist: [{ id: "i1", title: "Foto rear", done: true }, { id: "i2", title: "Lapor", done: false }] }] : []);
   const [taskTitle, setTaskTitle] = useState("");
   const [docs, setDocs] = useState<Doc[]>(DEMO ? [{ id: "doc1", channelId: "c1", name: "seal-report.md", kind: "markdown", mime: "text/markdown", size: 128, sha256: "demo" }] : []);
@@ -209,6 +272,10 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   const olderHeight = useRef<number | null>(null);
   const docRequest = useRef(0);
   const threadRequest = useRef(0);
+  const channelRequest = useRef(0);
+  const taskRequest = useRef(0);
+  const approvalRequest = useRef(0);
+  const readThrough = useRef(new Map<string, number>());
 
   useLayoutEffect(() => {
     const list = chatList.current;
@@ -221,22 +288,66 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
 
   const refreshChannels = useCallback(async () => {
     if (DEMO) return;
-    await get("/api/bot"); // Ensure the personal bot appears in the member picker.
-    const [c, u] = await Promise.all([get("/api/channels"), get("/api/users")]);
-    setChannels(c.channels); setUsers(u.users);
+    const id = ++channelRequest.current;
+    const c = await get("/api/channels");
+    if (channelRequest.current !== id) return;
+    setChannels(c.channels);
     setActiveId((cur) => c.channels.some((channel: Channel) => channel.id === cur) ? cur : c.channels[0]?.id ?? null);
   }, [get]);
+  const refreshUsers = useCallback(async () => {
+    await get("/api/bot"); // Ensure the personal bot appears in the member picker.
+    setUsers((await get("/api/users")).users);
+  }, [get]);
+
+  const markVisibleChat = useCallback(() => {
+    if (DEMO || !activeId || view !== "chat" || document.visibilityState !== "visible" ||
+      !chatList.current || !stickToBottom.current ||
+      ((sidebar || contextTab || stageDoc) && matchMedia("(max-width: 760px)").matches)) return;
+    const last = messages.findLast((m) => m.channelId === activeId);
+    const previous = readThrough.current.get(activeId) ?? 0;
+    if (!last || last.id <= previous) return;
+    readThrough.current.set(activeId, last.id);
+    void sendPost(`/api/channels/${activeId}/read`, { messageId: last.id }).then(refreshChannels).catch((e) => {
+      if (readThrough.current.get(activeId) === last.id) readThrough.current.set(activeId, previous);
+      report(e);
+    });
+  }, [activeId, contextTab, messages, refreshChannels, report, sendPost, sidebar, stageDoc, view]);
+  useEffect(() => {
+    markVisibleChat();
+    const viewport = matchMedia("(max-width: 760px)");
+    document.addEventListener("visibilitychange", markVisibleChat);
+    viewport.addEventListener("change", markVisibleChat);
+    return () => {
+      document.removeEventListener("visibilitychange", markVisibleChat);
+      viewport.removeEventListener("change", markVisibleChat);
+    };
+  }, [markVisibleChat]);
 
   const openChannel = (id: string) => {
     setActiveId(id); setSidebar(false); setView("chat");
-    stickToBottom.current = true;
+    if (activeId !== id) stickToBottom.current = true;
     closeThread(); closeDoc(); setPresentBanner(null);
   };
-  const refreshWork = useCallback(async () => {
+  const refreshApprovals = useCallback(async () => {
     if (DEMO) return;
-    const [a, tk] = await Promise.all([get("/api/approvals"), get("/api/tasks")]);
-    setApprovals(a.approvals); setTasks(tk.tasks);
+    const id = ++approvalRequest.current;
+    const pending = await get("/api/approvals");
+    const history = await get("/api/approvals?status=history");
+    if (approvalRequest.current === id)
+      setApprovals([...new Map([...pending.approvals, ...history.approvals].map((a: Approval) => [a.id, a] as const)).values()]);
   }, [get]);
+  const refreshTasks = useCallback(async () => {
+    if (DEMO) return;
+    const id = ++taskRequest.current;
+    const data = await get("/api/tasks");
+    if (taskRequest.current === id) setTasks(data.tasks);
+  }, [get]);
+  useEffect(() => {
+    const expires = Math.min(...approvals.filter((a) => a.status === "pending").map((a) => a.expiresAt));
+    if (DEMO || !Number.isFinite(expires)) return;
+    const timer = setTimeout(() => void refreshApprovals().catch(report), Math.max(0, expires - Date.now()) + 500);
+    return () => clearTimeout(timer);
+  }, [approvals, refreshApprovals, report]);
 
   const refreshDocs = useCallback(async (channelId: string) => {
     if (DEMO) return;
@@ -254,17 +365,14 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
     stickToBottom.current = true;
     if (!activeId) return;
     let current = true;
-    get(`/api/channels/${activeId}/messages?limit=100`).then(async (data) => {
+    get(`/api/channels/${activeId}/messages?limit=100`).then((data) => {
       if (!current) return;
       setMessages((ms) => mergeMessages(data.messages, ms)); setNextBefore(data.nextBefore);
-      const last = data.messages.at(-1);
-      if (last) await sendPost(`/api/channels/${activeId}/read`, { messageId: last.id });
-      if (current) setChannels((cs) => cs.map((c) => c.id === activeId ? { ...c, unread: 0 } : c));
     }).catch(report);
     void refreshDocs(activeId).catch(report);
     void refreshMembers(activeId).catch(report);
     return () => { current = false; };
-  }, [activeId, get, report, refreshDocs, refreshMembers, sendPost]);
+  }, [activeId, get, report, refreshDocs, refreshMembers]);
 
   // Realtime: durable SSE with Last-Event-ID replay (lugas subscribeSse).
   useEffect(() => {
@@ -272,6 +380,14 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
     let sub: ReturnType<typeof subscribeSse> | undefined;
     let toastTimer: ReturnType<typeof setTimeout> | undefined;
     let stopped = false;
+    const refreshes = new Map<() => Promise<unknown>, ReturnType<typeof setTimeout>>();
+    const refreshSoon = (fn: () => Promise<unknown>, silent = false) => {
+      if (refreshes.has(fn)) return;
+      refreshes.set(fn, setTimeout(() => {
+        refreshes.delete(fn);
+        void fn().catch((e) => { if (!silent) report(e); });
+      }, 60));
+    };
     void get("/api/events/cursor").then(({ cursor }) => {
       if (stopped) return;
       sub = subscribeSse<any>("/api/events", {
@@ -286,12 +402,12 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
             setMessages((ms) => mergeMessages(ms, [m]));
             if (m.parentId && m.parentId === threadRef.current)
               setThreadReplies((rs) => mergeMessages(rs, [m]));
-            void sendPost(`/api/channels/${m.channelId}/read`, { messageId: m.id }).catch(report);
-            if (m.authorId.startsWith("bot:")) void refreshWork().catch(report);
-          } else {
-            setChannels((cs) => cs.map((c) => c.id === m.channelId && m.authorId !== user.id
-              ? { ...c, unread: c.unread + 1 } : c));
           }
+          if (m.authorId !== user.id) refreshSoon(refreshChannels);
+        } else if (ev.event === "task.changed") {
+          refreshSoon(refreshTasks, true);
+        } else if (ev.event === "approval.changed") {
+          refreshSoon(refreshApprovals, true);
         } else if (ev.event === "doc.presented") {
           const doc = data.payload.doc as Doc;
           if (data.payload.scope === "self" && data.targetUserId === user.id) {
@@ -303,17 +419,19 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
           setToast(`@${data.payload.message.authorName} mentioned you`);
           clearTimeout(toastTimer); toastTimer = setTimeout(() => setToast(""), 4000);
         } else if (ev.event === "channel.created" || ev.event === "channel.member_added") {
-          void refreshChannels().catch(report);
+          refreshSoon(refreshChannels);
+          refreshSoon(refreshUsers);
           if (activeRef.current === data.channelId) void refreshMembers(data.channelId).catch(report);
         }
       },
       });
-      return Promise.all([refreshChannels(), refreshWork()]);
+      return Promise.all([refreshChannels(), refreshUsers(), refreshTasks(), refreshApprovals()]);
     }).catch(report);
     return () => {
       stopped = true; sub?.close(); clearTimeout(toastTimer);
+      for (const timer of refreshes.values()) clearTimeout(timer);
     };
-  }, [user.id, refreshChannels, refreshWork, refreshMembers, get, sendPost, report]);
+  }, [user.id, refreshChannels, refreshUsers, refreshTasks, refreshApprovals, refreshMembers, get, report]);
 
   const loadOlder = async () => {
     if (!activeId || !nextBefore) return;
@@ -335,7 +453,8 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   };
   const changeView = (next: View) => {
     setView(next); setSidebar(false); closeThread(); closeDoc(); setError("");
-    if (next === "agent" || next === "tasks") void refreshWork().catch(report);
+    if (next === "tasks") void refreshTasks().catch(report);
+    if (next === "approvals") void refreshApprovals().catch(report);
     if (next === "docs" && activeId) void refreshDocs(activeId).catch(report);
     if (next === "members" && activeId) void refreshMembers(activeId).catch(report);
   };
@@ -365,6 +484,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
     const rootId = m.parentId ?? m.id;
     const root = messages.find((msg) => msg.id === rootId) ?? (rootId === m.id ? m : null);
     closeDoc(); setThreadDraft("");
+    setContextTab("thread");
     setThreadRoot(root); setThreadReplies(messages.filter((msg) => msg.parentId === rootId));
     if (DEMO) return;
     const data = await get(`/api/channels/${m.channelId}/messages/${rootId}/thread`);
@@ -409,22 +529,22 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
     setNewName(""); await refreshChannels(); openChannel(data.channel.id);
   };
   const decideApproval = async (id: string, ok: boolean) => {
-    if (DEMO) { setApprovals((as) => as.filter((a) => a.id !== id)); return; }
+    if (DEMO) { setApprovals((as) => as.map((a) => a.id === id ? { ...a, status: ok ? "consumed" : "rejected" } : a)); return; }
     try { await sendPost(`/api/approvals/${id}/${ok ? "approve" : "reject"}`, {}); }
-    finally { await Promise.all([refreshWork(), refreshChannels()]); }
+    finally { await Promise.all([refreshApprovals(), refreshChannels()]); }
   };
   const createTask = async () => {
     if (!taskTitle.trim() || !activeId) return;
     if (DEMO) { setTasks((ts) => [...ts, { id: `t${Date.now()}`, channelId: activeId, title: taskTitle, assigneeId: user!.id, status: "open", dueAt: null, checklist: [] }]); setTaskTitle(""); return; }
     await sendPost("/api/tasks", { channelId: activeId, title: taskTitle, assigneeId: user.id });
-    setTaskTitle(""); await refreshWork();
+    setTaskTitle(""); await refreshTasks();
   };
   const patchTask = async (task: Task, patch: any) => {
     if (DEMO) { setTasks((ts) => ts.map((x) => x.id === task.id ? { ...x, ...patch } : x)); return; }
     const res = await fetch(`/api/tasks/${task.id}`, { method: "PATCH", credentials: "include", signal: lifetime.signal,
       headers: { "content-type": "application/json" }, body: JSON.stringify(patch) });
     if (!res.ok) throw new Error(`Task update failed (${res.status})`);
-    await refreshWork();
+    await refreshTasks();
   };
   const openDm = async (other: User) => {
     if (DEMO) return;
@@ -433,83 +553,119 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   };
 
   const closeDoc = () => { docRequest.current++; setStageDoc(null); setStageText(""); };
-  const closeThread = () => { threadRequest.current++; setThreadRoot(null); setThreadReplies([]); setThreadDraft(""); };
+  const closeThread = () => { threadRequest.current++; setThreadRoot(null); setThreadReplies([]); setThreadDraft(""); setContextTab(null); };
 
   const group = (kind: string, label: string) => (
     <div key={kind}><div className="group">{label}</div>
-      {channels.filter((c) => c.kind === kind).map((c) => (
-        <button key={c.id} className={`chan ${c.id === activeId ? "active" : ""}`} onClick={() => openChannel(c.id)}>
-          <span>{kind === "dm" ? "@" : kind === "workgroup" ? "▦" : "#"} {c.name ?? "DM"}</span>
+      {channels.filter((c) => c.kind === kind).map((c) => {
+        const Icon = kind === "dm" ? UserRound : kind === "workgroup" ? LayoutGrid : Hash;
+        return <button key={c.id} className={`chan ${c.id === activeId && view === "chat" ? "active" : ""}`}
+          aria-current={c.id === activeId && view === "chat" ? "true" : undefined} onClick={() => openChannel(c.id)}>
+          <span className="channel-label"><Icon size={15} aria-hidden="true" />{c.name ?? "Direct message"}</span>
           {c.unread > 0 && <span className="badge">{c.unread}</span>}
-        </button>))}
+        </button>;
+      })}
     </div>
   );
   const messageIds = new Set(messages.map((m) => m.id));
   const replyCounts = new Map<number, number>();
   for (const m of messages) if (m.parentId) replyCounts.set(m.parentId, (replyCounts.get(m.parentId) ?? 0) + 1);
   const msgView = (m: Message, inThread = false) => (
-    <div key={m.id} className={`msg ${m.authorId === user.id ? "mine" : ""}`}>
-      <span className="who">{m.authorName}</span>
-      <span className="when">{new Date(m.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
-      <div className="body">{m.body}</div>
-      {!inThread && <div className="acts"><button onClick={() => act(() => openThread(m))}>Thread{replyCounts.has(m.id) ? ` · ${replyCounts.get(m.id)}` : ""}</button></div>}
-    </div>
+    <article key={m.id} className="msg">
+      <span aria-hidden="true" className="avatar">{initials(m.authorName)}</span>
+      <div className="message-copy">
+        <span className="who">{m.authorName}</span>
+        <span className="when">{new Date(m.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+        <div className="body">{m.body}</div>
+        {!inThread && <div className="acts"><button onClick={() => act(() => openThread(m))}>
+          <MessageCircle size={13} aria-hidden="true" />{replyCounts.has(m.id) ? `${replyCounts.get(m.id)} ${replyCounts.get(m.id) === 1 ? "reply" : "replies"}` : "Thread"}
+        </button></div>}
+      </div>
+    </article>
   );
 
-  const views = [["chat", "Chat"], ["tasks", "Tasks"], ["docs", "Docs"],
-    ["agent", approvals.length ? `My Bot (${approvals.length})` : "My Bot"]] as const;
-  const tabs = (mobile: boolean) => views.map(([id, label]) => (
-    <button key={id} aria-pressed={view === id && (!mobile || !sidebar)}
-      className={view === id && !sidebar ? "active" : ""} onClick={() => changeView(id)}>{label}</button>
-  ));
+  const pending = approvals.filter((a) => a.status === "pending").length;
+  const channelTasks = tasks.filter((tk) => tk.channelId === activeId);
+  const myTasks = tasks.filter((tk) => tk.assigneeId === user.id && ["open", "doing"].includes(tk.status)).length;
+  const nameOf = (id: string) => users.find((u) => u.id === id)?.name ?? (id === user.id ? user.name : id === `bot:${user.id}` ? `${user.name}Bot` : "Unknown requester");
+  const views = [["chat", "Chat", MessageCircle], ["tasks", "Tasks", ListChecks], ["approvals", "Approvals", ClipboardList],
+    ["docs", "Docs", FileText], ["agent", "My Bot", BotIcon]] as const;
+  const tab = ([id, label, Icon]: (typeof views)[number], mobile = false) => (
+    <button key={id} aria-pressed={view === id && !sidebar} aria-label={label} title={label}
+      className={mobile ? view === id && !sidebar ? "active" : "" : "rail-button"} onClick={() => changeView(id)}>
+      {mobile ? (id === "agent" ? "Bot" : label) : <Icon size={18} aria-hidden="true" />}
+      {id === "approvals" && pending > 0 && <span className="rail-count" aria-hidden="true">{pending}</span>}
+    </button>
+  );
+  const channelName = active?.name ?? "Direct message";
+  const pageName = views.find(([id]) => id === view)?.[1] ?? (view === "search" ? "Search" : "Members");
+  const openContext = (next: ContextTab) => { closeDoc(); setContextTab(next); };
   return (<>
     {toast && <div className="toast">{toast}</div>}
-    <div className={`layout ${threadRoot || stageDoc ? "with-thread" : ""}`}>
+    <div className={`layout ${contextTab || stageDoc ? "with-thread" : ""}`}>
+      <nav className="rail" aria-label="Desktop workspace views">
+        <button className="rail-button rail-home" title="Simpul home" aria-label="Simpul home" onClick={() => changeView("chat")}><Share2 size={19} /></button>
+        {views.map((item) => tab(item))}
+      </nav>
       <aside className={`side ${sidebar ? "mobile-open" : ""}`}>
-        <div className="brand"><h1>Simpul</h1>
-          {themeSwitcher}</div>
+        <div className="brand"><h1>Simpul</h1><span className="eyebrow">Internal</span></div>
         <div className="list">
+          <div className="group">Quick access</div>
+          <button className={`chan ${view === "approvals" ? "active" : ""}`} onClick={() => changeView("approvals")}>
+            <span className="channel-label"><ClipboardList size={15} />Approvals waiting</span>
+            {pending > 0 && <span className="badge">{pending}</span>}
+          </button>
+          <button className={`chan ${view === "tasks" ? "active" : ""}`} onClick={() => changeView("tasks")}>
+            <span className="channel-label"><ListChecks size={15} />Tasks</span>{myTasks > 0 && <span className="badge">{myTasks}</span>}
+          </button>
+          <button className={`chan ${view === "docs" ? "active" : ""}`} onClick={() => changeView("docs")}><span className="channel-label"><FileText size={15} />Document library</span></button>
           {group("channel", "Channels")}{group("workgroup", "Workgroups")}{group("dm", "Direct messages")}
-          <details><summary className="chan">People</summary>
+          <details><summary className="chan">New direct message</summary>
             {users.filter((u) => u.id !== user.id && !u.id.startsWith("ext:")).map((u) => (
-              <button key={u.id} className="chan" onClick={() => act(() => openDm(u))}><span>@ {u.name}</span></button>))}
+              <button key={u.id} className="chan" onClick={() => act(() => openDm(u))}><span className="channel-label"><UserRound size={15} />{u.name}</span></button>))}
           </details>
-            <div className="group">New</div>
-            <div style={{ display: "grid", gap: 6, padding: "0 4px" }}>
-              <input placeholder="Name" value={newName} onChange={(e) => setNewName(e.target.value)} />
-              <select value={newKind} onChange={(e) => setNewKind(e.target.value)}>
+          <details><summary className="chan">New conversation</summary>
+            <form className="fields" onSubmit={(e) => { e.preventDefault(); act(createChannel); }}>
+              <input aria-label="Conversation name" placeholder="Name" value={newName} onChange={(e) => setNewName(e.target.value)} required />
+              <select aria-label="Conversation kind" value={newKind} onChange={(e) => setNewKind(e.target.value)}>
                 <option value="channel">Channel</option><option value="workgroup">Workgroup</option>
               </select>
-              <button className="primary" onClick={() => act(createChannel)}>Create</button>
-            </div>
+              <button className="primary">Create</button>
+            </form>
+          </details>
         </div>
-        <div style={{ padding: 12, borderTop: "1px solid var(--line)", fontSize: 13 }}>
-          {user.name} ({user.role}){DEMO ? " · demo" : ""}{" "}
-          {!DEMO && <button className="icon" title="Logout" aria-label="Logout" onClick={() => act(logout)}><LogOut size={17} /></button>}
+        <div className="profile">
+          {themeSwitcher}
+          <div className="profile-user"><span className="avatar" aria-hidden="true">{initials(user.name)}</span>
+            <div><strong>{user.name}</strong><span className="topic">{user.role}</span></div>
+            {!DEMO && <button className="icon" title="Logout" aria-label="Logout" onClick={() => act(logout)}><LogOut size={17} /></button>}
+          </div>
           {sidebar && error && <p role="alert">{error}</p>}
         </div>
       </aside>
+      <header className="workspace-bar">
+        <span>Simpul <span aria-hidden="true">/</span> <strong>{view === "chat" && active ? channelName : pageName}</strong></span>
+        <button className="icon" title="Search messages" aria-label="Search messages" onClick={() => changeView("search")}><Search size={17} /></button>
+      </header>
       <main className="main">
-        <div className="head"><div>
-          <h2>{active ? `${active.kind === "dm" ? "@" : "#"} ${active.name ?? "DM"}` : "Pick a channel"}</h2>
+        {view === "chat" && <><div className="head conversation-head"><div>
+          <h2>{active ? `${active.kind === "channel" ? "# " : ""}${channelName}` : "Pick a channel"}</h2>
           {active?.topic && <div className="topic">{active.topic}</div>}
         </div><div className="actions">
-          <button className="icon" title="Search messages" aria-label="Search messages" onClick={() => changeView("search")}><Search size={17} /></button>
+          <button className="icon mobile-search" title="Search messages" aria-label="Search messages" onClick={() => changeView("search")}><Search size={17} /></button>
           <button className="icon" title="Channel members" aria-label="Channel members" disabled={!activeId} onClick={() => changeView("members")}><Users size={17} /></button>
+          <button className="icon" title="Conversation panel" aria-label="Conversation panel" aria-pressed={!!contextTab}
+            disabled={!activeId} onClick={() => contextTab ? closeThread() : openContext(threadRoot ? "thread" : "context")}><PanelRight size={17} /></button>
         </div></div>
-        <nav className="view-tabs" aria-label="Workspace views">{tabs(false)}</nav>
+        {active && <nav className="conversation-tabs" aria-label="Conversation views">
+          <button aria-current="page" onClick={() => changeView("chat")}>Messages</button>
+          <button onClick={() => changeView("docs")}>Files <span className="badge">{docs.length}</span></button>
+          <button onClick={() => changeView("tasks")}>Linked tasks <span className="badge">{channelTasks.length}</span></button>
+        </nav>}</>}
         {error && <p className="notice" role="alert">{error}</p>}
-        {view === "agent" && <div className="panel">
-        {approvals.map((a) => (
-          <div key={a.id} className="settings-band" role="alert">
-            <h3>Approval needed: {a.action}</h3>
-            <div className="meta">Requested by {a.requestedBy} · exact args {JSON.stringify(a.args)} · expires {new Date(a.expiresAt).toLocaleTimeString()}</div>
-            <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
-              <button className="primary" onClick={() => act(() => decideApproval(a.id, true))}>Approve once</button>
-              <button onClick={() => act(() => decideApproval(a.id, false))}>Reject</button>
-            </div>
-          </div>))}
-        {!DEMO && <AgentControls admin={user.role === "admin"} channels={channels} get={get} post={sendPost} />}
+        {view === "approvals" && <ApprovalQueue approvals={approvals} nameOf={nameOf} decide={decideApproval} />}
+        {view === "agent" && <div className="panel"><div className="settings-band"><h2>My Bot</h2></div>
+          {!DEMO && <AgentControls admin={user.role === "admin"} channels={channels} get={get} post={sendPost} />}
         </div>}
         {view === "tasks" && <div className="panel settings-band">
           <h3>Tasks{active ? ` · ${active.name ?? ""}` : ""}</h3>
@@ -577,6 +733,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
         <div className="msgs" aria-label="Messages" ref={chatList} onScroll={(e) => {
           const list = e.currentTarget;
           stickToBottom.current = list.scrollHeight - list.scrollTop - list.clientHeight < 32;
+          markVisibleChat();
         }}>
           {nextBefore && <button className="archive" onClick={() => act(loadOlder)}>Load older messages</button>}
           {messages.filter((m) => m.channelId === activeId && (!m.parentId || !messageIds.has(m.parentId))).map((m) => msgView(m))}
@@ -585,20 +742,49 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
           <textarea aria-label="Message" placeholder={active ? `Message ${active.name ?? "DM"}` : "Select a channel"} value={draft} disabled={!active}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); act(send); } }} />
-          <button className="primary" disabled={!active || !draft.trim()} onClick={() => act(send)}>Send</button>
+          <button className="icon primary" title="Send" aria-label="Send" disabled={!active || !draft.trim()} onClick={() => act(send)}><Send size={17} /></button>
         </div>
         </>}
       </main>
-      {threadRoot && <aside className="thread">
-        <div className="head"><h2>Thread</h2><button className="icon" title="Close thread" aria-label="Close thread" onClick={closeThread}><X size={17} /></button></div>
-        <div className="msgs">{msgView(threadRoot, true)}{threadReplies.map((m) => msgView(m, true))}</div>
-        <div className="composer">
+      {contextTab && <aside className="thread" aria-label="Conversation panel">
+        <div className="head"><h2>Conversation panel</h2><button className="icon" title={contextTab === "thread" ? "Close thread" : "Close panel"}
+          aria-label={contextTab === "thread" ? "Close thread" : "Close panel"} onClick={closeThread}><X size={17} /></button></div>
+        <nav className="context-tabs" aria-label="Conversation panel views">
+          {([["thread", "Thread"], ["context", "Context"], ["bot", "Personal Bot"]] as const).map(([id, label]) =>
+            <button key={id} aria-pressed={contextTab === id} onClick={() => openContext(id)}>{label}</button>)}
+        </nav>
+        {contextTab === "thread" && <><div className="msgs" aria-label="Thread messages">
+          <h3>Thread</h3>
+          {threadRoot ? <>{msgView(threadRoot, true)}{threadReplies.map((m) => msgView(m, true))}</> : <p className="topic">No thread selected.</p>}
+        </div>
+        {threadRoot && <div className="composer">
           <textarea placeholder="Reply in thread…" value={threadDraft} onChange={(e) => setThreadDraft(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); act(() => send(threadRoot.id)); } }} />
-          <button className="primary" onClick={() => act(() => send(threadRoot.id))}>Reply</button>
-        </div>
+          <button className="icon primary" title="Reply" aria-label="Reply" disabled={!threadDraft.trim()} onClick={() => act(() => send(threadRoot.id))}><Send size={17} /></button>
+        </div>}</>}
+        {contextTab === "context" && <div className="panel">
+          <section className="settings-band"><h3>{channelName}</h3>{active?.topic && <p className="topic">{active.topic}</p>}
+            <button onClick={() => changeView("members")}><Users size={15} /> {members.length} members</button>
+          </section>
+          <section className="settings-band"><h3>Documents</h3>
+            {docs.filter((doc) => doc.channelId === activeId).slice(0, 5).map((doc) =>
+              <button key={doc.id} className="chan" onClick={() => act(() => openDoc(doc))}><span className="channel-label"><FileText size={15} />{doc.name}</span></button>)}
+            <button onClick={() => changeView("docs")}>Document library</button>
+          </section>
+          <section className="settings-band"><h3>Linked tasks</h3>
+            {channelTasks.slice(0, 5).map((task) => <div className="task" key={task.id}>{task.title}<span className="topic">{task.status}</span></div>)}
+            <button onClick={() => changeView("tasks")}>View tasks</button>
+          </section>
+        </div>}
+        {contextTab === "bot" && <section className="settings-band">
+          <h3>{nameOf(`bot:${user.id}`)}</h3>
+          <div className="actions">
+            {!DEMO && <button className="primary" onClick={() => act(() => openDm({ id: `bot:${user.id}`, name: nameOf(`bot:${user.id}`), role: "member" }))}>Message bot</button>}
+            <button onClick={() => changeView("agent")}>Bot settings</button>
+          </div>
+        </section>}
       </aside>}
-      {stageDoc && !threadRoot && <aside className="stage" aria-label="Document stage">
+      {stageDoc && <aside className="stage" aria-label="Document stage">
         <div className="head"><div><h2>{stageDoc.name}</h2>
           <div className="topic">{stageDoc.kind} · {stageDoc.size} bytes · sha256 {stageDoc.sha256.slice(0, 12)}…</div></div>
           <button className="icon" title="Close document" aria-label="Close document" onClick={closeDoc}><X size={17} /></button></div>
@@ -609,7 +795,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
             <tr key={i}>{row.split(",").map((cell, j) => i === 0 ? <th key={j}>{cell}</th> : <td key={j}>{cell}</td>)}</tr>))}</tbody></table>}
           {(stageDoc.kind === "markdown" || stageDoc.kind === "text") && <pre>{stageText}</pre>}
         </div>
-        <div style={{ display: "flex", gap: 8, padding: 12, borderTop: "1px solid var(--line)" }}>
+        <div className="stage-footer">
           <button className="primary" onClick={() => act(() => presentDoc(stageDoc, "channel"))}>Present to channel</button>
           {stageDoc.url && <a href={stageDoc.url} target="_blank" rel="noreferrer">Open signed link</a>}
         </div>
@@ -619,7 +805,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
       <button aria-pressed={sidebar} className={sidebar ? "active" : ""} onClick={() => {
         setSidebar((open) => !open); closeThread(); closeDoc();
       }}>Channels</button>
-      {tabs(true)}
+      {views.map((item) => tab(item, true))}
     </nav>
   </>);
 }

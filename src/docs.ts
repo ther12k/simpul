@@ -244,12 +244,13 @@ export function createDocs(db: Database, hub: EventHub, authority: Authority, op
 
   /** Bot context read: text kinds only, always taint-wrapped. */
   async function readForBot(docId: string, actorId: string) {
-    const got = getDoc(docId, actorId);
-    if ("error" in got) return got;
-    const { doc } = got;
+    const r = getRow(docId);
+    if (!r) return { error: "Document not found", status: 404 };
+    const decision = authority.authorize({ actorId, action: "doc.read", channelId: r.channel_id });
+    if (!decision.allow) return { error: decision.reason, status: 403 };
+    const doc = rowToDoc(r);
     if (doc.kind === "pdf" || doc.kind === "image")
       return { doc, wrapped: wrapUntrustedDoc(doc, `[binary ${doc.kind} document, ${doc.size} bytes; no text extracted in phase 1]`) };
-    const r = getRow(docId);
     const text = await fileAt(r.storage_path).text();
     return { doc, wrapped: wrapUntrustedDoc(doc, text) };
   }

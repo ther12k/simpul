@@ -84,7 +84,7 @@ export function deleteUserData(db: Database, userId: string, filesDir?: string) 
         ["channel_members", "user_id=?"], ["message_mentions", "user_id=?"],
         ["user_model_configs", "owner_id=?"], ["model_config_tests", "owner_id=?"],
         ["companion_channels", "companion_id=?"], ["companions", "id=?"],
-        ["bot_jobs", "bot_id=?"], ["bot_jobs", "owner_id=?"], ["bot_job_triggers", "bot_id=?"],
+        ["bot_jobs", "bot_id=?"], ["bot_jobs", "owner_id=?"], ["bot_daily_usage", "owner_id=?"], ["bot_job_triggers", "bot_id=?"],
         ["tasks", "created_by=?"], ["doc_presentations", "presented_by=?"],
         ["principal_scopes", "principal_id=?"], ["stream_events", "actor_id=?"], ["stream_events", "target_user_id=?"],
         ["stream_events", "instr(payload,json_quote(?))>0"],
