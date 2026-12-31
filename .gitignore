@@ -3,3 +3,5 @@ data/*.db
 data/*.db-*
 public/assets/
 .env
+playwright-report/
+test-results/

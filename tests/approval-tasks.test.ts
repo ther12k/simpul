@@ -48,7 +48,8 @@ describe("slice3 authority tiers", () => {
   });
 
   test("approval consume-once exact args + replay 409 + wrong approver 403", () => {
-    const { authority, channelId, botId } = setup();
+    const { db, authority, channelId, botId } = setup();
+    db.query("UPDATE channel_members SET role='admin' WHERE channel_id=? AND user_id=?").run(channelId, botId);
     const a = authority.requestApproval({ action: "channel.delete",
       args: { channelId }, requestedBy: botId, approverId: "u1", channelId });
     expect(a.expiresAt - a.createdAt).toBe(15 * 60_000);
@@ -79,6 +80,42 @@ describe("slice3 authority tiers", () => {
     expect(s.authority.approve(b.id, "u1", () => ({}))).toMatchObject({ status: 409 });
   });
 
+  test.each(["bot scope", "all bot scopes", "owner scope", "owner membership", "owner role", "bot role", "kill"])(
+    "approval is denied and audited when current %s no longer permits it", (change) => {
+      const { db, authority, bot, channelId, botId } = setup();
+      db.query("UPDATE channel_members SET role='admin' WHERE channel_id=? AND user_id=?").run(channelId, botId);
+      const approval = authority.requestApproval({ action: "channel.delete", args: { channelId },
+        requestedBy: botId, approverId: "u1", channelId });
+      if (change.endsWith("scope")) db.query("DELETE FROM principal_scopes WHERE principal_id=? AND scope='structure.write'")
+        .run(change === "bot scope" ? botId : "u1");
+      if (change === "all bot scopes") db.query("DELETE FROM principal_scopes WHERE principal_id=?").run(botId);
+      if (change === "owner membership") db.query("DELETE FROM channel_members WHERE channel_id=? AND user_id='u1'").run(channelId);
+      if (change.endsWith("role")) db.query("UPDATE channel_members SET role='member' WHERE channel_id=? AND user_id=?")
+        .run(channelId, change === "bot role" ? botId : "u1");
+      if (change === "kill") bot.setKill("global", true, "u1");
+      let ran = false;
+      expect(authority.approve(approval.id, "u1", () => { ran = true; })).toMatchObject({ status: 403 });
+      expect(ran).toBe(false);
+      expect(authority.getApproval(approval.id)?.status).toBe("failed");
+      expect(db.query("SELECT 1 FROM audit_logs WHERE action='approval.denied' AND target=?").get(approval.id)).not.toBeNull();
+      db.close();
+    });
+
+  test("approval cannot redirect a task delete or let arguments supply an executor identity", () => {
+    const { db, tasks, authority, botId, channelId } = setup();
+    const task = tasks.createTask({ actorId: "u1", channelId, title: "Original" });
+    if ("error" in task) throw new Error(task.error);
+    const approval = authority.requestApproval({ action: "task.delete", args: { taskId: task.task.id, actorId: "u3" },
+      requestedBy: botId, approverId: "u1", channelId });
+    const args = authority.approve(approval.id, "u1", (_action, _args, actorId) => actorId);
+    expect(args).toMatchObject({ result: botId });
+    const redirected = authority.requestApproval({ action: "task.delete", args: { taskId: task.task.id },
+      requestedBy: botId, approverId: "u1", channelId });
+    db.exec("UPDATE tasks SET channel_id=NULL");
+    expect(authority.approve(redirected.id, "u1", () => { throw new Error("must not execute"); })).toMatchObject({ status: 403 });
+    db.close();
+  });
+
   test("bot channel.delete tool -> approval card, owner approve deletes channel", async () => {
     const s = setup();
     // Make bot admin so role gate passes, owner u1 approves.
@@ -99,7 +136,7 @@ describe("slice3 authority tiers", () => {
       expect(action).toBe("channel.delete");
       return s.channels.deleteChannel(String(args.channelId));
     });
-    expect("approval" in r).toBe(true);
+    expect(r).toMatchObject({ approval: { status: "consumed" } });
     expect(s.channels.channelExists(s.channelId)).toBeNull();
   });
 });
@@ -142,5 +179,45 @@ describe("slice3 tasks", () => {
     const { tasks, channelId } = setup();
     expect(tasks.createTask({ actorId: "ext1", channelId, title: "nope" }))
       .toMatchObject({ status: 403 });
+  });
+
+  test("task cursors preserve order through tied due dates, undated tasks, and access filters", () => {
+    const { db, tasks, channels, channelId } = setup();
+    try {
+      const add = (title: string, dueAt: number | null, channel: string | null = channelId, actorId = "u1") => {
+        const result = tasks.createTask({ actorId, channelId: channel, title, dueAt, assigneeId: actorId });
+        if ("error" in result) throw new Error(result.error);
+        return result.task.id;
+      };
+      const tied = [add("Tied 1", 10), add("Tied 2", 10), add("Tied 3", 10)].sort();
+      const early = add("Early", 1);
+      const undated = add("Undated", null);
+      const personal = add("Personal", 2, null);
+      const secret = channels.createChannel({ kind: "channel", name: "Hidden", creatorId: "u3" });
+      if ("error" in secret) throw new Error(secret.error);
+      add("Hidden task", 3, secret.channel.id, "u3");
+      const collect = (channelId?: string) => {
+        const ids: string[] = [];
+        let cursor: string | undefined;
+        do {
+          const page = tasks.listTasks("u1", { channelId, limit: 2, cursor });
+          if ("error" in page) throw new Error(page.error);
+          expect(page.total).toBe(channelId ? 5 : 6);
+          expect(page.myOpen).toBe(page.total);
+          ids.push(...page.tasks.map((task) => task.id));
+          cursor = page.nextCursor ?? undefined;
+          if (ids.length > 6) throw new Error("Task cursor did not advance");
+        } while (cursor);
+        return ids;
+      };
+      expect(collect()).toEqual([early, personal, ...tied, undated]);
+      expect(collect(channelId)).toEqual([early, ...tied, undated]);
+      expect(tasks.listTasks("u1", { cursor: "invalid" })).toMatchObject({ status: 422 });
+      const page = tasks.listTasks("u1", { channelId, limit: 1 });
+      if ("error" in page) throw new Error(page.error);
+      expect(tasks.listTasks("u3", { channelId, cursor: page.nextCursor! })).toMatchObject({ status: 403 });
+    } finally {
+      db.close();
+    }
   });
 });

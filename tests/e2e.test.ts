@@ -18,9 +18,10 @@ const replies = [
 ];
 const app = createApp(openDb(dbPath), { adapter: { chat: async () => replies[Math.min(i++, 1)]! } as any, debounceMs: 0 });
 let server: any, base: string, cookie = "", channelId = "";
+let stopWorker: () => void;
 const H = () => ({ ...authHeaders, cookie });
-beforeAll(() => { server = app.serve({ port: 0 }); base = String(server.url); });
-afterAll(() => server.stop(true));
+beforeAll(() => { server = app.serve({ port: 0 }); base = String(server.url); stopWorker = app.services.startBotWorker(10); });
+afterAll(() => { stopWorker(); server.stop(true); });
 
 describe("slice6 E2E acceptance", () => {
   test("passkey -> channel -> message -> bot task -> doc present -> approval", async () => {
@@ -33,8 +34,12 @@ describe("slice6 E2E acceptance", () => {
     expect(add.status).toBe(201);
     const msg = await fetch(`${base}api/channels/${channelId}/messages`, { method: "POST", headers: H(), body: JSON.stringify({ body: "@RizkyBot make task" }) });
     expect(msg.status).toBe(201);
-    await Bun.sleep(300);
-    const tasks = await (await fetch(`${base}api/tasks`, { headers: H() })).json() as any;
+    let tasks: any;
+    for (let tries = 0; tries < 100; tries++) {
+      tasks = await (await fetch(`${base}api/tasks`, { headers: H() })).json();
+      if (tasks.tasks.length) break;
+      await Bun.sleep(10);
+    }
     expect(JSON.stringify(tasks)).toContain("E2E task");
     const fd = new FormData();
     fd.append("file", new File(["# Report\nhello"], "report.md", { type: "text/markdown" }));
@@ -53,13 +58,25 @@ describe("slice6 E2E acceptance", () => {
     const m = backup(dbPath, filesDir, out);
     expect(m.files.length).toBeGreaterThan(0);
     writeFileSync(join(out, "files", m.files[0].name), "corrupt");
-    expect(() => restore(out, join(dir, "r.db"), join(dir, "rfiles"))).toThrow("hash mismatch");
+    expect(() => restore(out, join(dir, "r.db"), join(dir, "rfiles"))).toThrow(/hash mismatch/i);
     const out2 = join(dir, "backup2"); backup(dbPath, filesDir, out2);
     restore(out2, join(dir, "r.db"), join(dir, "rfiles"));
     const db = openDb(join(dir, "r.db"));
     expect((db.query("SELECT COUNT(*) c FROM channels").get() as any).c).toBeGreaterThan(0);
     expect(existsSync(join(dir, "rfiles", m.files[0].name))).toBe(true);
-    db.close();
+    process.env.SIMPUL_FILES_DIR = join(dir, "rfiles");
+    const restored = createApp(db).serve({ hostname: "127.0.0.1", port: 0 });
+    try {
+      const { id } = db.query("SELECT id FROM documents").get() as {id: string};
+      const meta = await fetch(new URL(`/api/docs/${id}`, restored.url), { headers: H() });
+      expect(meta.status).toBe(200);
+      const { doc } = await meta.json() as any;
+      const file = await fetch(new URL(doc.url, restored.url));
+      expect(file.status).toBe(200);
+      expect(await file.text()).toBe("# Report\nhello");
+    } finally {
+      restored.stop(true); process.env.SIMPUL_FILES_DIR = filesDir; db.close();
+    }
   });
   test("retention: purge old + delete channel/user", () => {
     const db = openDb(dbPath);

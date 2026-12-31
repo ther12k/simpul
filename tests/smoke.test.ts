@@ -7,13 +7,14 @@ const { createApp, LUGAS_PIN } = await import("../src/app");
 const { openDb } = await import("../src/db");
 const { createSimpulTree } = await import("../src/client/api");
 const { registerPasskey, authHeaders } = await import("./helpers/authenticator");
+const { resolveBindHost } = await import("../src/server");
 
 const app = createApp(openDb(join(mkdtempSync(join(tmpdir(), "simpul-")), "test.db")));
 let server: ReturnType<typeof app.serve>;
 let base: string;
 let cookie = "";
 beforeAll(async () => {
-  server = app.serve({ port: 0 }); base = String(server.url);
+  server = app.serve({ hostname: resolveBindHost(), port: 0 }); base = String(server.url);
   cookie = (await registerPasskey(base, "Smoke")).cookie;
 });
 afterAll(() => server.stop(true));
@@ -68,5 +69,34 @@ describe("slice 0a smoke", () => {
     const res = await fetch(base);
     expect(res.status).toBe(200);
     expect(await res.text()).toContain("Simpul");
+  });
+
+  test("dev listener accepts only numeric loopback", () => {
+    expect(resolveBindHost()).toBe("127.0.0.1");
+    expect(resolveBindHost("")).toBe("127.0.0.1");
+    expect(resolveBindHost("::1")).toBe("::1");
+    for (const host of ["localhost", "0.0.0.0", "::", "192.168.0.1"])
+      expect(() => resolveBindHost(host)).toThrow(/loopback/);
+    expect(new URL(base).hostname).toBe("127.0.0.1");
+  });
+
+  test("manual smoke asserts health, anonymous denial and authenticated upload", async () => {
+    const run = async (url: string) => {
+      const proc = Bun.spawn([process.execPath, "run", "scripts/smoke.ts", url], {
+        cwd: join(import.meta.dir, ".."), stdout: "pipe", stderr: "pipe",
+        env: { ...process.env, SIMPUL_ORIGIN: authHeaders.origin, SIMPUL_SMOKE_COOKIE: cookie },
+      });
+      return Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    };
+    const [status, out] = await run(base);
+    expect(status).toBe(0);
+    expect(out).toContain("SMOKE-OK");
+    const stub = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ ok: true }) });
+    try {
+      const [code, stdout, stderr] = await run(String(stub.url));
+      expect(code).toBe(1);
+      expect(stdout).not.toContain("SMOKE-OK");
+      expect(stderr).toContain("SMOKE-FAIL");
+    } finally { stub.stop(true); }
   });
 });

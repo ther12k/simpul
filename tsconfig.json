@@ -17,6 +17,7 @@
   "include": [
     "src",
     "scripts",
-    "tests"
+    "tests",
+    "playwright.config.ts"
   ]
 }

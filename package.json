@@ -8,15 +8,19 @@
     "build:client": "bun run scripts/build-client.ts",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
+    "test:browser": "playwright test",
     "smoke": "bun run scripts/smoke.ts"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "lucide-react": "1.97.0",
     "lugas": "github:ther12k/lugas#fde54d6303853479cc5f5a28da2383538c5a8b32",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "zod": "^4.4.3"
   },
   "devDependencies": {
+    "@playwright/test": "1.66.1",
     "@types/bun": "1.5.0",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",

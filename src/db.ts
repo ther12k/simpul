@@ -6,6 +6,7 @@ import { dirname } from "node:path";
 export function openDb(path = process.env.SIMPUL_DB ?? "data/simpul.db"): Database {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
   const db = new Database(path, { create: true });
+  db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec(`CREATE TABLE IF NOT EXISTS smoke_events (

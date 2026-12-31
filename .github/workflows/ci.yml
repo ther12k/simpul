@@ -15,3 +15,11 @@ jobs:
       - run: bun run build:client
       - run: bun run typecheck
       - run: bun test
+      - run: bunx playwright install --with-deps chromium
+      - run: bun run test:browser
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: workspace-browser-screenshots
+          path: test-results/**/*.png
+          if-no-files-found: ignore
