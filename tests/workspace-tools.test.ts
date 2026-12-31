@@ -160,10 +160,13 @@ test("MCP operates channels, groups, messages, tasks, documents, members and Spa
   const { doc } = await call("doc.upload", { ...cid, name: "handoff.txt", mime: "text/plain", data: "Tm90ZXM=" });
   expect(await call("doc.list", cid)).toEqual({ docs: [doc], nextBefore: null });
   const { doc: secondDoc } = await call("doc.upload", { ...cid, name: "second.txt", mime: "text/plain", data: "Tm90ZXM=" });
+  s.db.query("UPDATE documents SET created_at=? WHERE id=?").run(doc.createdAt, secondDoc.id);
+  const [olderId, newerId] = [doc.id, secondDoc.id].sort();
   const docsPage = await call("doc.list", { ...cid, limit: 1 });
-  expect(docsPage).toMatchObject({ docs: [expect.objectContaining({ id: docsPage.nextBefore })] });
+  expect(docsPage.docs.map((row: { id: string }) => row.id)).toEqual([newerId]);
+  expect(docsPage.nextBefore).toBe(newerId);
   const olderDocs = await call("doc.list", { ...cid, before: docsPage.nextBefore, limit: 1 });
-  expect([docsPage.docs[0].id, olderDocs.docs[0].id].sort()).toEqual([doc.id, secondDoc.id].sort());
+  expect(olderDocs.docs.map((row: { id: string }) => row.id)).toEqual([olderId]);
   expect(olderDocs.nextBefore).toBeNull();
   expect(await call("doc.list", { channelId: s.channel, before: docsPage.nextBefore }, false)).toMatchObject({ status: 404 });
   expect(await call("doc.read", { ...cid, docId: doc.id })).toMatchObject({ doc, data: "Tm90ZXM=", encoding: "base64" });
