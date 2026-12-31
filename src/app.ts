@@ -10,7 +10,7 @@ import { createTasks } from "./tasks";
 import { createDocs, MAX_DOC_BYTES } from "./docs";
 import { createAttach, type AttachOpts } from "./attach";
 
-export const LUGAS_PIN = "de6e6529150ff21b3562cf881ce79a76048018c1";
+export const LUGAS_PIN = "fde54d6303853479cc5f5a28da2383538c5a8b32";
 
 
 const indexHtml = `<!doctype html>

@@ -1,6 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { subscribeSse } from "lugas/client";
+import { subscribeSse, passkeyRegistrationOptions, passkeyRegistrationResponse, passkeyAuthenticationOptions, passkeyAuthenticationResponse } from "lugas/client";
 import { createSimpulTree } from "./api";
 
 type User = { id: string; name: string; role: string };
@@ -9,11 +9,6 @@ type Approval = { id: string; action: string; args: any; requestedBy: string; ex
 type Task = { id: string; channelId: string | null; title: string; assigneeId: string | null; status: string; dueAt: number | null; checklist: { id: string; title: string; done: boolean }[] };
 type Doc = { id: string; channelId: string; name: string; kind: string; mime: string; size: number; sha256: string; url?: string };
 type Message = { id: number; channelId: string; authorId: string; authorName: string; parentId: number | null; body: string; mentions: string[]; createdAt: number };
-
-const b64urlToBytes = (s: string) =>
-  Uint8Array.from(atob(s.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
-const bytesToB64url = (b: ArrayBuffer) =>
-  btoa(String.fromCharCode(...new Uint8Array(b))).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
 
 async function post(path: string, body: unknown) {
   const res = await fetch(path, {
@@ -199,15 +194,8 @@ function App() {
     setError("");
     try {
       const { options, challenge, userId } = await post("/api/auth/register/options", { name, inviteCode: inviteCode || undefined });
-      options.challenge = b64urlToBytes(options.challenge);
-      options.user.id = b64urlToBytes(options.user.id);
-      options.excludeCredentials = (options.excludeCredentials ?? []).map((c: any) => ({ ...c, id: b64urlToBytes(c.id) }));
-      const cred = await (navigator as any).credentials.create({ publicKey: options });
-      await post("/api/auth/register/verify", { userId, challenge, response: { id: cred.id, response: {
-        clientDataJSON: bytesToB64url(cred.response.clientDataJSON),
-        attestationObject: bytesToB64url(cred.response.attestationObject),
-        transports: cred.response.getTransports?.() ?? [],
-      } } });
+      const cred = await navigator.credentials.create({ publicKey: passkeyRegistrationOptions(options) as PublicKeyCredentialCreationOptions });
+      await post("/api/auth/register/verify", { userId, challenge, response: passkeyRegistrationResponse(cred) });
       const s = await getJson("/api/auth/status"); setUser(s.user);
     } catch (e: any) { setError(e.message ?? String(e)); }
   };
@@ -215,15 +203,8 @@ function App() {
     setError("");
     try {
       const { options, challenge } = await post("/api/auth/login/options", {});
-      options.challenge = b64urlToBytes(options.challenge);
-      options.allowCredentials = (options.allowCredentials ?? []).map((c: any) => ({ ...c, id: b64urlToBytes(c.id) }));
-      const cred = await (navigator as any).credentials.get({ publicKey: options });
-      await post("/api/auth/login/verify", { challenge, response: { id: cred.id, response: {
-        clientDataJSON: bytesToB64url(cred.response.clientDataJSON),
-        authenticatorData: bytesToB64url(cred.response.authenticatorData),
-        signature: bytesToB64url(cred.response.signature),
-        userHandle: cred.response.userHandle ? bytesToB64url(cred.response.userHandle) : null,
-      } } });
+      const cred = await navigator.credentials.get({ publicKey: passkeyAuthenticationOptions(options) as PublicKeyCredentialRequestOptions });
+      await post("/api/auth/login/verify", { challenge, response: passkeyAuthenticationResponse(cred) });
       const s = await getJson("/api/auth/status"); setUser(s.user);
     } catch (e: any) { setError(e.message ?? String(e)); }
   };

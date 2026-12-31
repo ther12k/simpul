@@ -1,6 +1,6 @@
 # Lugas feedback ledger (Simpul dogfood)
 
-Pinned Lugas: `de6e6529150ff21b3562cf881ce79a76048018c1` (PR #581 chat dogfood merged: passkey/session/SSE/upload).
+Pinned Lugas: `fde54d6303853479cc5f5a28da2383538c5a8b32` (PR #593 passkey client helpers).
 Rule: real issues only, free to report, Dot triages first. Workarounds marked here.
 
 | Date | Slice | Friction | Severity | Workaround | Lugas issue |
@@ -18,3 +18,4 @@ Positive: passkey register/login/logout/expiry/CSRF all worked first try with vi
 | 2026-12-31 | 1a | Query/params zod schemas (`z.coerce`) worked first try for search/list/thread routes; typed client routeTree hand-list grows per route (existing #524). FTS5/mentions/idempotency app-owned SQLite, no Lugas gap. | positive/low | Hand descriptor in src/client/api.ts | existing ther12k/lugas#524 |
 | 2026-12-31 | 1b | `sse()` writer + cleanup return and `subscribeSse` client (reconnect/Last-Event-ID/heartbeat watchdog) worked first try for durable replay + live fan-out. App-owned: stream_events table, membership filter, hub. | positive | src/events.ts | - |
 | 2026-12-31 | pin | Updated pin `83a95775` -> `de6e6529150ff21b3562cf881ce79a76048018c1`: #583 RESOLVED (bun condition types->src; tsconfig `paths` workaround removed, `customConditions:["bun"]` + Bun.build `conditions:["bun"]` for browser target). #586 RESOLVED (CeremonyBinding in ChallengeStore put/take, verify returns bound userId; Simpul persists binding in auth_challenges + asserts match). | resolved | - | ther12k/lugas#583, #586 |
+| 2026-12-31 | pin | Updated pin `de6e6529` -> `fde54d63`: passkey client helpers adopted (`passkeyRegistration/AuthenticationOptions+Response` from `lugas/client`), hand-rolled b64url in client removed. 0b DX friction resolved. | resolved | - | ther12k/lugas#593 |
