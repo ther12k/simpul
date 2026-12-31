@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, rmSync } from "node:fs";
+import { basename, join } from "node:path";
 import { recordEvent, type EventHub } from "./events";
 import type { Authority } from "./authority";
 
@@ -124,6 +124,7 @@ export function createDocs(db: Database, hub: EventHub, authority: Authority, op
   const now = opts.now ?? Date.now;
   const dir = opts.dir ?? process.env.SIMPUL_FILES_DIR ?? "data/files";
   mkdirSync(dir, { recursive: true });
+  const fileAt = (storagePath: string) => Bun.file(join(dir, basename(storagePath)));
   // Signing secret: env wins; else persisted random so URLs survive restart.
   let secret: string | undefined = opts.secret ?? process.env.SIMPUL_FILES_SECRET;
   if (!secret) {
@@ -157,14 +158,29 @@ export function createDocs(db: Database, hub: EventHub, authority: Authority, op
     if (!check.ok) return { error: check.error, status: check.status };
     const id = crypto.randomUUID();
     const sha256 = createHash("sha256").update(input.bytes).digest("hex");
-    const storagePath = join(dir, `${id}.${check.ext}`);
+    const storageName = `${id}.${check.ext}`;
+    const storagePath = join(dir, storageName);
     await Bun.write(storagePath, input.bytes);
     const safeName = input.name.replace(/[^\w.\- ]+/g, "_").slice(0, 200) || `doc.${check.ext}`;
-    db.query(`INSERT INTO documents VALUES (?,?,?,?,?,?,?,?,?,?)`)
-      .run(id, input.channelId, input.uploaderId, safeName, check.kind, check.mime,
-        input.bytes.length, sha256, storagePath, now());
-    authority.audit(input.uploaderId, null, "doc.upload", id,
-      { channelId: input.channelId, name: safeName, kind: check.kind, size: input.bytes.length, sha256 });
+    try {
+      const current = db.transaction(() => {
+        const current = authority.authorize({ actorId: input.uploaderId, action: "doc.upload", channelId: input.channelId });
+        if (!current.allow) return current;
+        db.query(`INSERT INTO documents VALUES (?,?,?,?,?,?,?,?,?,?)`)
+          .run(id, input.channelId, input.uploaderId, safeName, check.kind, check.mime,
+            input.bytes.length, sha256, storageName, now());
+        authority.audit(input.uploaderId, null, "doc.upload", id,
+          { channelId: input.channelId, name: safeName, kind: check.kind, size: input.bytes.length, sha256 });
+        return current;
+      }).immediate();
+      if (!current.allow) {
+        rmSync(storagePath, { force: true });
+        return { error: current.reason, status: 403 };
+      }
+    } catch (error) {
+      rmSync(storagePath, { force: true });
+      throw error;
+    }
     const doc = rowToDoc(getRow(id));
     return { doc, url: signedUrl(id, input.uploaderId) };
   }
@@ -192,7 +208,7 @@ export function createDocs(db: Database, hub: EventHub, authority: Authority, op
     if (!r) return { error: "Document not found", status: 404 };
     if (!verifySigned(docId, userId, exp, sig)) return { error: "Signed URL expired or invalid", status: 403 };
     if (!isMember(r.channel_id, userId)) return { error: "Not a channel member", status: 403 };
-    const file = Bun.file(r.storage_path);
+    const file = fileAt(r.storage_path);
     if (!(await file.exists())) return { error: "File missing from storage", status: 410 };
     return { doc: rowToDoc(r), file };
   }
@@ -217,7 +233,7 @@ export function createDocs(db: Database, hub: EventHub, authority: Authority, op
         type: "doc.presented", channelId: r.channel_id, actorId: input.actorId,
         targetUserId,
         payload: { presentationId: id, scope: input.scope, doc,
-          url: targetUserId ? signedUrl(input.docId, targetUserId) : undefined },
+        },
       });
     })();
     hub.publish([event!]);
@@ -234,7 +250,7 @@ export function createDocs(db: Database, hub: EventHub, authority: Authority, op
     if (doc.kind === "pdf" || doc.kind === "image")
       return { doc, wrapped: wrapUntrustedDoc(doc, `[binary ${doc.kind} document, ${doc.size} bytes; no text extracted in phase 1]`) };
     const r = getRow(docId);
-    const text = await Bun.file(r.storage_path).text();
+    const text = await fileAt(r.storage_path).text();
     return { doc, wrapped: wrapUntrustedDoc(doc, text) };
   }
 

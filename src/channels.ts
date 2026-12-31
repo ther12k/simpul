@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { recordEvent, type EventHub, type StreamEvent } from "./events";
+import { DELETED_USER, deleteChannelData } from "./retention";
 
 /** Slice 1a: channels/workgroups/DMs, members, messages, threads,
  * mentions, FTS5 search, last_read cursors, idempotency.
@@ -76,6 +77,7 @@ const channelRow = (r: any): Channel => ({
 
 export function createChannels(db: Database, hub?: EventHub) {
   migrateChannels(db);
+  let onMessage: ((message: Message) => void) | undefined;
 
   const membership = (channelId: string, userId: string) =>
     db.query("SELECT role, last_read_message_id FROM channel_members WHERE channel_id = ? AND user_id = ?")
@@ -110,7 +112,7 @@ export function createChannels(db: Database, hub?: EventHub) {
       .all(channelId) as any[]).map((r) => ({ id: r.id, name: r.name, role: r.role, joinedAt: r.joined_at }));
 
   const userExists = (userId: string) =>
-    db.query("SELECT id FROM users WHERE id = ?").get(userId) !== null;
+    userId !== DELETED_USER && db.query("SELECT id FROM users WHERE id = ?").get(userId) !== null;
 
   function createChannel(input: {
     kind: ChannelKind; name?: string; topic?: string; creatorId: string; memberIds?: string[];
@@ -203,6 +205,7 @@ export function createChannels(db: Database, hub?: EventHub) {
   function postMessage(input: {
     channelId: string; authorId: string; body: string;
     parentId?: number; idempotencyKey?: string; mentionUserIds?: string[];
+    beforeDispatch?: (message: Message) => void;
   }): { message: Message; replayed: boolean } | { error: string; status: number } {
     if (!channelExists(input.channelId)) return { error: "Channel not found", status: 404 };
     if (!membership(input.channelId, input.authorId)) return { error: "Not a member", status: 403 };
@@ -239,6 +242,8 @@ export function createChannels(db: Database, hub?: EventHub) {
         db.query("INSERT OR IGNORE INTO message_mentions VALUES (?,?)").run(id, uid);
       }
       const message = getMessage(id)!;
+      input.beforeDispatch?.(message);
+      onMessage?.(message);
       pending.push(recordEvent(db, {
         type: "message.created", channelId: input.channelId, actorId: input.authorId,
         payload: { message },
@@ -255,15 +260,22 @@ export function createChannels(db: Database, hub?: EventHub) {
     return { message: getMessage(id)!, replayed: false };
   }
 
-  function listMessages(channelId: string, userId: string, opts: { after?: number; limit?: number } = {}) {
+  function listMessages(channelId: string, userId: string, opts: { after?: number; before?: number; limit?: number } = {}) {
     if (!channelExists(channelId)) return { error: "Channel not found", status: 404 };
     if (!membership(channelId, userId)) return { error: "Not a member", status: 403 };
+    if (opts.after !== undefined && opts.before !== undefined) return { error: "Use one message cursor", status: 422 };
     const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
+    const forward = opts.after !== undefined;
     const rows = db.query(`SELECT msg.*, u.name AS author_name FROM messages msg
       JOIN users u ON u.id = msg.author_id
-      WHERE msg.channel_id = ? AND msg.id > ? ORDER BY msg.id ASC LIMIT ?`)
-      .all(channelId, opts.after ?? 0, limit) as any[];
-    return { messages: rows.map(messageRow) };
+      WHERE msg.channel_id = ? AND msg.id ${forward ? ">" : "<="} ?
+      ORDER BY msg.id ${forward ? "ASC" : "DESC"} LIMIT ?`)
+      .all(channelId, opts.after ?? (opts.before === undefined ? Number.MAX_SAFE_INTEGER : opts.before - 1), limit + 1) as any[];
+    const page = rows.slice(0, limit);
+    if (!forward) page.reverse();
+    return { messages: page.map(messageRow),
+      nextBefore: !forward && rows.length > limit ? page[0].id as number : null,
+      nextAfter: forward && rows.length > limit ? page.at(-1).id as number : null };
   }
 
   function thread(channelId: string, userId: string, parentId: number) {
@@ -317,18 +329,14 @@ export function createChannels(db: Database, hub?: EventHub) {
   }
 
   const listUsers = () =>
-    (db.query("SELECT id, name, role FROM users ORDER BY name").all() as any[])
+    (db.query("SELECT id, name, role FROM users WHERE id!=? ORDER BY name").all(DELETED_USER) as any[])
       .map((r) => ({ id: r.id, name: r.name, role: r.role }));
 
-  /** Tier3 destructive: caller gated by authority/approval. Cascade
-   * removes members/messages/mentions; tasks in channel are detached. */
+  /** Tier3 destructive: caller gated by authority/approval. */
   function deleteChannel(channelId: string) {
     const channel = channelExists(channelId);
     if (!channel) return { error: "Channel not found", status: 404 };
-    db.transaction(() => {
-      try { db.query("UPDATE tasks SET channel_id=NULL WHERE channel_id=?").run(channelId); } catch {}
-      db.query("DELETE FROM channels WHERE id=?").run(channelId);
-    })();
+    deleteChannelData(db, channelId);
     return { ok: true, channelId };
   }
 
@@ -343,7 +351,8 @@ export function createChannels(db: Database, hub?: EventHub) {
   return {
     membership, isMember, addMemberAsSystem, removeMemberAsSystem, channelExists, getChannel, listChannels, members,
     createChannel, addMember, postMessage, listMessages, thread, markRead, search, listUsers,
-    deleteChannel,
+    deleteChannel, getMessage,
+    onMessagePosted: (handler: (message: Message) => void) => { onMessage = handler; },
   };
 }
 

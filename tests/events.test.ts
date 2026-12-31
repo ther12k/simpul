@@ -7,8 +7,10 @@ import { authHeaders, registerPasskey } from "./helpers/authenticator";
 process.env.SIMPUL_INVITE_CODE = "test-invite";
 const { openDb } = await import("../src/db");
 const { createApp } = await import("../src/app");
+const { recordEvent } = await import("../src/events");
 
-const app = createApp(openDb(join(mkdtempSync(join(tmpdir(), "simpul-events-")), "test.db")));
+const db = openDb(join(mkdtempSync(join(tmpdir(), "simpul-events-")), "test.db"));
+const app = createApp(db);
 let server: ReturnType<typeof app.serve>;
 let base: string;
 beforeAll(() => { server = app.serve({ port: 0 }); base = String(server.url); });
@@ -103,5 +105,31 @@ describe("slice 1b SSE stream_events", () => {
     expect(msg.status).toBe(201);
     expect(await budiText).toContain("event: message.created");
     expect(await citraText).not.toContain("live-pesan-baru");
+  });
+
+  test("SSE pages past 500 visible rows without skips, duplicates, or hidden targeted rows", async () => {
+    const cursor = (await (await fetch(`${base}api/events/cursor`, { headers: { cookie: budi } })).json() as any).cursor;
+    const ids = db.transaction(() => {
+      const visible: number[] = [];
+      for (let i = 0; i < 1100; i++) {
+        recordEvent(db, { type: "mention", channelId: "previous-channel", actorId: "owner",
+          targetUserId: budiId, payload: { withheld: true } });
+        visible.push(recordEvent(db, { type: "message.created", channelId, actorId: "owner", payload: { i } }).id);
+      }
+      return visible;
+    })();
+    const stream = await fetch(`${base}api/events`, { headers: { cookie: budi, "last-event-id": String(cursor) } });
+    const text = await readUntil(stream, "event: ready");
+    expect(text).not.toContain("withheld");
+    expect([...text.matchAll(/^id: (\d+)$/gm)].map((m) => Number(m[1]))).toEqual(ids);
+  });
+
+  test("logout closes existing stream before delivering more workspace data", async () => {
+    const cursor = (await (await fetch(`${base}api/events/cursor`, { headers: { cookie: budi } })).json() as any).cursor;
+    const stream = await fetch(`${base}api/events?lastEventId=${cursor}`, { headers: { cookie: budi } });
+    const received = stream.text();
+    expect((await post("api/auth/logout", budi, {})).status).toBe(200);
+    expect((await post(`api/channels/${channelId}/messages`, rizky, { body: "after logout" })).status).toBe(201);
+    expect(await received).not.toContain("after logout");
   });
 });

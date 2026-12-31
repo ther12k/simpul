@@ -1,8 +1,11 @@
 import type { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import { DELETED_USER } from "./retention";
 import {
   createPasskeyManager,
   createSessionManager,
   csrfGuard,
+  parseCookies,
   createMemoryRateLimitStore,
   rateLimit,
   type CeremonyBinding,
@@ -65,10 +68,12 @@ function sessionStore(db: Database): SessionStore<SessionData> {
       return row ? toRecord(row) : null;
     },
     set: (key, r) => {
-      db.query(`INSERT INTO sessions (key,data,created_at,expires_at,last_seen_at)
-        VALUES (?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET data=excluded.data,
+      const saved = db.query(`INSERT INTO sessions (key,data,created_at,expires_at,last_seen_at)
+        SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM users WHERE id=?)
+        ON CONFLICT(key) DO UPDATE SET data=excluded.data,
         created_at=excluded.created_at, expires_at=excluded.expires_at, last_seen_at=excluded.last_seen_at`)
-        .run(key, JSON.stringify(r.data), r.createdAt, r.expiresAt, r.lastSeenAt);
+        .run(key, JSON.stringify(r.data), r.createdAt, r.expiresAt, r.lastSeenAt, r.data.userId);
+      if (!saved.changes) throw new Error("Account no longer exists");
     },
     delete: (key) => { db.query("DELETE FROM sessions WHERE key = ?").run(key); },
     consume: (key) => {
@@ -106,20 +111,36 @@ export function createAuth(db: Database) {
     rpId: RP_ID, rpName: "Simpul", origins: [ORIGIN],
     challengeStore: challengeStore(db), requireUserVerification: true,
   });
+  const secure = ORIGIN.startsWith("https://");
+  const cookieName = secure ? "__Host-session" : "simpul-session";
   const sessions = createSessionManager<SessionData>({
     store: sessionStore(db),
     maxAgeSeconds: SESSION_MAX_AGE, idleTimeoutSeconds: SESSION_IDLE,
     sameSite: "lax",
     // __Host- Secure cookie on https; plain name for local http dev.
-    ...(ORIGIN.startsWith("https://") ? {} : { secure: false, cookieName: "simpul-session" }),
+    secure, cookieName,
   });
+  // Streams must check revocation without counting a heartbeat as user activity.
+  const sessionCheck = (request: Request, userId: string) => {
+    const token = parseCookies(request)[cookieName] ?? "";
+    const key = createHash("sha256").update(token).digest("hex");
+    return () => {
+      const row = db.query(`SELECT expires_at,last_seen_at FROM sessions WHERE key=?
+        AND json_extract(data,'$.userId')=?`).get(key, userId) as
+        {expires_at: number; last_seen_at: number} | null;
+      const at = Date.now();
+      return !!row && at < row.expires_at &&
+        (SESSION_IDLE === 0 || at - row.last_seen_at < SESSION_IDLE * 1000);
+    };
+  };
   const csrf = csrfGuard({ trustedOrigins: [ORIGIN] });
   const authRate = rateLimit({
     limit: 60, windowMs: 60_000, store: createMemoryRateLimitStore(), keyPrefix: "auth:",
   });
 
   const userCount = () =>
-    (db.query("SELECT COUNT(*) AS n FROM users").get() as { n: number }).n;
+    (db.query("SELECT COUNT(*) AS n FROM users WHERE id!=? AND id NOT LIKE 'bot:%' AND id NOT LIKE 'ext:%'")
+      .get(DELETED_USER) as { n: number }).n;
   const getUser = (id: string): User | null => {
     const row = db.query("SELECT * FROM users WHERE id = ?").get(id) as any;
     return row ? { id: row.id, name: row.name, role: row.role, createdAt: row.created_at } : null;
@@ -133,7 +154,7 @@ export function createAuth(db: Database) {
   };
 
   return {
-    passkeys, sessions, csrf, authRate, userCount, getUser, credentialById,
+    passkeys, sessions, sessionCheck, csrf, authRate, userCount, getUser, credentialById,
     get inviteCode() { return inviteCode(); },
   };
 }

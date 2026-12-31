@@ -5,8 +5,7 @@ import type { Database } from "bun:sqlite";
  * describe, then fanned out to in-process subscribers. Replay reads the
  * table with a Last-Event-ID cursor. Visibility is deny-default and
  * checked at delivery time (replay and live): a user sees an event only
- * if they are currently a member of its channel, or it targets them
- * directly (mention). Retention/pruning is a later slice. */
+ * if they are currently a member of its channel and any target matches. */
 
 export type StreamEvent = {
   id: number;
@@ -62,22 +61,23 @@ export function createEventHub(db: Database) {
   const subscribers = new Set<{ userId: string; send: (e: StreamEvent) => void }>();
 
   const canSee = (userId: string, e: StreamEvent): boolean => {
-    if (e.targetUserId !== null) return e.targetUserId === userId;
-    if (!e.channelId) return false;
+    if (e.targetUserId !== null && e.targetUserId !== userId) return false;
+    if (!e.channelId) return e.targetUserId === userId;
     return db.query("SELECT 1 FROM channel_members WHERE channel_id = ? AND user_id = ?")
       .get(e.channelId, userId) !== null;
   };
 
   /** Replay durable events after cursor, membership-filtered. */
-  function replay(userId: string, afterId: number, limit = 500): StreamEvent[] {
+  function replay(userId: string, afterId: number, limit = 500, throughId = Number.MAX_SAFE_INTEGER): StreamEvent[] {
     const rows = db.query(`SELECT e.* FROM stream_events e
-      WHERE e.id > ? AND (
-        e.target_user_id = ?
-        OR (e.target_user_id IS NULL AND EXISTS (
+      WHERE e.id > ? AND e.id <= ? AND (
+        e.target_user_id IS NULL OR e.target_user_id = ?
+      ) AND (
+        (e.channel_id IS NULL AND e.target_user_id IS NOT NULL) OR EXISTS (
           SELECT 1 FROM channel_members m
-          WHERE m.channel_id = e.channel_id AND m.user_id = ?))
+          WHERE m.channel_id = e.channel_id AND m.user_id = ?)
       ) ORDER BY e.id ASC LIMIT ?`)
-      .all(afterId, userId, userId, Math.min(Math.max(limit, 1), 1000)) as any[];
+      .all(afterId, throughId, userId, userId, Math.min(Math.max(limit, 1), 1000)) as any[];
     return rows.map(rowToEvent);
   }
 

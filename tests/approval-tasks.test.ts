@@ -48,7 +48,8 @@ describe("slice3 authority tiers", () => {
   });
 
   test("approval consume-once exact args + replay 409 + wrong approver 403", () => {
-    const { authority, channelId, botId } = setup();
+    const { db, authority, channelId, botId } = setup();
+    db.query("UPDATE channel_members SET role='admin' WHERE channel_id=? AND user_id=?").run(channelId, botId);
     const a = authority.requestApproval({ action: "channel.delete",
       args: { channelId }, requestedBy: botId, approverId: "u1", channelId });
     expect(a.expiresAt - a.createdAt).toBe(15 * 60_000);
@@ -79,6 +80,42 @@ describe("slice3 authority tiers", () => {
     expect(s.authority.approve(b.id, "u1", () => ({}))).toMatchObject({ status: 409 });
   });
 
+  test.each(["bot scope", "all bot scopes", "owner scope", "owner membership", "owner role", "bot role", "kill"])(
+    "approval is denied and audited when current %s no longer permits it", (change) => {
+      const { db, authority, bot, channelId, botId } = setup();
+      db.query("UPDATE channel_members SET role='admin' WHERE channel_id=? AND user_id=?").run(channelId, botId);
+      const approval = authority.requestApproval({ action: "channel.delete", args: { channelId },
+        requestedBy: botId, approverId: "u1", channelId });
+      if (change.endsWith("scope")) db.query("DELETE FROM principal_scopes WHERE principal_id=? AND scope='structure.write'")
+        .run(change === "bot scope" ? botId : "u1");
+      if (change === "all bot scopes") db.query("DELETE FROM principal_scopes WHERE principal_id=?").run(botId);
+      if (change === "owner membership") db.query("DELETE FROM channel_members WHERE channel_id=? AND user_id='u1'").run(channelId);
+      if (change.endsWith("role")) db.query("UPDATE channel_members SET role='member' WHERE channel_id=? AND user_id=?")
+        .run(channelId, change === "bot role" ? botId : "u1");
+      if (change === "kill") bot.setKill("global", true, "u1");
+      let ran = false;
+      expect(authority.approve(approval.id, "u1", () => { ran = true; })).toMatchObject({ status: 403 });
+      expect(ran).toBe(false);
+      expect(authority.getApproval(approval.id)?.status).toBe("failed");
+      expect(db.query("SELECT 1 FROM audit_logs WHERE action='approval.denied' AND target=?").get(approval.id)).not.toBeNull();
+      db.close();
+    });
+
+  test("approval cannot redirect a task delete or let arguments supply an executor identity", () => {
+    const { db, tasks, authority, botId, channelId } = setup();
+    const task = tasks.createTask({ actorId: "u1", channelId, title: "Original" });
+    if ("error" in task) throw new Error(task.error);
+    const approval = authority.requestApproval({ action: "task.delete", args: { taskId: task.task.id, actorId: "u3" },
+      requestedBy: botId, approverId: "u1", channelId });
+    const args = authority.approve(approval.id, "u1", (_action, _args, actorId) => actorId);
+    expect(args).toMatchObject({ result: botId });
+    const redirected = authority.requestApproval({ action: "task.delete", args: { taskId: task.task.id },
+      requestedBy: botId, approverId: "u1", channelId });
+    db.exec("UPDATE tasks SET channel_id=NULL");
+    expect(authority.approve(redirected.id, "u1", () => { throw new Error("must not execute"); })).toMatchObject({ status: 403 });
+    db.close();
+  });
+
   test("bot channel.delete tool -> approval card, owner approve deletes channel", async () => {
     const s = setup();
     // Make bot admin so role gate passes, owner u1 approves.
@@ -99,7 +136,7 @@ describe("slice3 authority tiers", () => {
       expect(action).toBe("channel.delete");
       return s.channels.deleteChannel(String(args.channelId));
     });
-    expect("approval" in r).toBe(true);
+    expect(r).toMatchObject({ approval: { status: "consumed" } });
     expect(s.channels.channelExists(s.channelId)).toBeNull();
   });
 });

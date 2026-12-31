@@ -11,7 +11,11 @@ const env = { SIMPUL_MASTER_KEY: randomBytes(32).toString("base64") } as NodeJS.
 const publicResolve = async () => ["93.184.216.34"];
 const mockFetch = (async (url: any, init: any) => {
   expect(String(url)).toEndWith("/chat/completions");
-  expect(init.headers.authorization).toBe("Bearer sk-test-123");
+  expect(new Headers(init.headers).get("authorization")).toBe("Bearer sk-test-123");
+  expect(new Headers(init.headers).get("host")).toBe("api.example.com");
+  expect(init.redirect).toBe("error");
+  expect(init.tls.serverName).toBe("api.example.com");
+  expect(new URL(url).hostname).toBe("93.184.216.34");
   return new Response(JSON.stringify({ choices: [{ message: { content: "pong" } }] }),
     { status: 200, headers: { "content-type": "application/json" } });
 }) as typeof fetch;
@@ -125,5 +129,50 @@ describe("slice5 attach", () => {
     const c = attach.authenticateCompanion(`Bearer ${ro.token}`)!;
     expect(attach.companionAction(c, "message.post", { channelId: mine.channel.id, body: "x" }).status).toBe(403);
     expect(attach.companionAction(c, "message.list", { channelId: mine.channel.id }).status).toBe(200);
+  });
+
+  test("companion history and suggestions require live owner access and supported exact args", () => {
+    const { db, attach, channels, authority, channelId, otherId } = setup();
+    const attached = attach.attachCompanion("u1", { name: "Scout", channelIds: [channelId, channelId] });
+    if ("error" in attached) throw new Error(attached.error);
+    expect(attached.companion.channelIds).toEqual([channelId]);
+    const c = attach.authenticateCompanion(`Bearer ${attached.token}`)!;
+    expect(attach.companionAction(c, "thread.reply", { body: "missing channel" }).status).toBe(403);
+    expect(attach.companionAction(c, "suggest.doc.read", { docId: "missing" }).status).toBe(403);
+    expect(attach.companionAction(c, "suggest.task.create", { channelId: otherId, title: "not allowed" }).status).toBe(403);
+    expect(attach.companionAction(c, "suggest.channel.create", { name: "test", actorId: "u2" }).status).toBe(422);
+    const r = attach.companionAction(c, "suggest.task.create", { channelId, title: "suggested" });
+    expect(r.status).toBe(202);
+    channels.removeMemberAsSystem(channelId, "u1");
+    expect(attach.companionAction(c, "message.list", { channelId }).status).toBe(403);
+    expect(authority.approve((r.body as any).approvalId, "u1", () => { throw new Error("must not execute"); }))
+      .toMatchObject({ status: 403 });
+    const suggestion = attach.companionAction(c, "suggest.channel.create", { name: "test" });
+    expect(suggestion.status).toBe(202);
+    attach.revokeCompanion("u1", c.id);
+    expect(authority.approve((suggestion.body as any).approvalId, "u1", () => { throw new Error("must not execute"); }))
+      .toMatchObject({ status: 403 });
+    db.close();
+  });
+
+  test("BYOK runtime fails closed on changed DNS/policy, with no fallback fetch", async () => {
+    const { db, channels, authority } = setup();
+    const cfg = { baseUrl: "https://api.example.com/v1", model: "m1", apiKey: "sk-test-123" };
+    let addresses = ["93.184.216.34"];
+    let requests = 0;
+    const attach = createAttach(db, channels, authority, { env, resolve: async () => addresses,
+      fetchFn: Object.assign(async (...args: Parameters<typeof fetch>) => { requests++; return mockFetch(...args); },
+        { preconnect: fetch.preconnect }) });
+    const tested = await attach.testByok("u1", cfg);
+    if ("error" in tested) throw new Error(tested.error);
+    expect(attach.saveByok("u1", { ...cfg, testId: tested.testId })).toHaveProperty("config.kind", "byok");
+    addresses = ["127.0.0.1"];
+    await expect(attach.adapterFor("u1")!.chat({ user: "test", system: "test", tools: [], signal: AbortSignal.timeout(1000) }))
+      .rejects.toThrow("private");
+    expect(requests).toBe(1);
+    expect("error" in await assertSafeBaseUrl("http://api.example.com/v1",
+      { ...env, SIMPUL_BYOK_ALLOWLIST: "api.example.com" }, publicResolve)).toBe(true);
+    expect(isPrivateIp("::ffff:c0a8:1")).toBe(true);
+    db.close();
   });
 });

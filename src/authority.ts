@@ -19,7 +19,11 @@ export const ACTION_TIERS: Record<string, Tier> = {
   "doc.upload": 2, "ui.present_doc": 2,
   "channel.delete": 3, "channel.member_remove": 3, "task.delete": 3,
 };
-export const tierOf = (action: string): Tier | null => ACTION_TIERS[action] ?? null;
+export const tierOf = (action: string): Tier | null => Object.hasOwn(ACTION_TIERS, action) ? ACTION_TIERS[action]! : null;
+export const roleFor = (action: string): ("owner" | "admin")[] | undefined =>
+  action === "channel.delete" || action === "channel.member_remove" ? ["owner", "admin"] : undefined;
+export const COMPANION_SUGGESTIONS = new Set(["channel.create", "task.create"]);
+const COMPANION_ACTIONS = new Set(["channel.list", "channel.read", "message.list", "message.post", "thread.reply"]);
 
 /** Scope each action needs. Deny if principal lacks it. */
 const ACTION_SCOPE: Record<string, string> = {
@@ -88,19 +92,16 @@ export function createAuthority(db: Database, opts: { now?: () => number } = {})
       { id: string; type: PrincipalType; owner_id: string | null } | null;
 
   function ensurePrincipal(id: string, type: PrincipalType, ownerId: string | null = null, scopes?: string[]) {
-    db.query("INSERT OR IGNORE INTO principals VALUES (?,?,?,?)").run(id, type, ownerId, now());
-    const p = principal(id)!;
-    // Seed default scopes once (explicit rows can narrow later by deleting).
-    const count = (db.query("SELECT COUNT(*) c FROM principal_scopes WHERE principal_id=?").get(id) as any).c;
-    if (count === 0) for (const s of scopes ?? DEFAULT_SCOPES[p.type])
-      db.query("INSERT OR IGNORE INTO principal_scopes VALUES (?,?)").run(id, s);
-    return p;
+    return db.transaction(() => {
+      const inserted = db.query("INSERT OR IGNORE INTO principals VALUES (?,?,?,?)").run(id, type, ownerId, now());
+      if (inserted.changes) for (const s of new Set(scopes ?? DEFAULT_SCOPES[type]))
+        db.query("INSERT INTO principal_scopes VALUES (?,?)").run(id, s);
+      return principal(id)!;
+    })();
   }
   const scopesOf = (id: string): string[] => {
     const rows = db.query("SELECT scope FROM principal_scopes WHERE principal_id=?").all(id) as any[];
-    if (rows.length) return rows.map((r) => r.scope);
-    const p = principal(id);
-    return p ? DEFAULT_SCOPES[p.type] : [];
+    return rows.map((r) => r.scope);
   };
   const isMember = (channelId: string, userId: string) =>
     db.query("SELECT role FROM channel_members WHERE channel_id=? AND user_id=?")
@@ -121,19 +122,29 @@ export function createAuthority(db: Database, opts: { now?: () => number } = {})
     const p = principal(input.actorId);
     // Humans without a principal row are still humans (pre-slice-3 users).
     const type: PrincipalType = p?.type ?? "human";
-    if (!p && !db.query("SELECT id FROM users WHERE id=?").get(input.actorId))
+    if (!db.query("SELECT id FROM users WHERE id=?").get(input.actorId) ||
+        (!p && /^(bot|ext):/.test(input.actorId)))
       return deny("Unknown principal");
-    if (type === "bot_external" && tier === 3) return deny("External companion cannot do Tier3 actions");
     const scope = ACTION_SCOPE[input.action]!;
+    if (type === "bot_external" && !COMPANION_ACTIONS.has(input.action))
+      return deny("External companion cannot perform internal actions");
     const scopes = p ? scopesOf(input.actorId) : DEFAULT_SCOPES.human;
     if (!scopes.includes(scope)) return deny(`Missing scope ${scope}`);
+    if (type !== "human") {
+      if (!p?.owner_id || !db.query("SELECT id FROM users WHERE id=?").get(p.owner_id))
+        return deny("Bot has no active owner");
+      const owner = principal(p.owner_id);
+      if (owner && (owner.type !== "human" || !scopesOf(owner.id).includes(scope)))
+        return deny(`Owner lacks scope ${scope}`);
+    }
     if (input.channelId) {
       const mine = isMember(input.channelId, input.actorId);
       if (!mine) return deny("Not a channel member");
-      // Internal bot acts only where its owner also belongs (owner ∩ bot).
-      if (type === "bot_internal") {
-        if (!p?.owner_id) return deny("Bot has no owner");
-        if (!isMember(input.channelId, p.owner_id)) return deny("Bot owner is not a channel member");
+      if (type !== "human") {
+        const ownerMember = isMember(input.channelId, p!.owner_id!);
+        if (!ownerMember) return deny("Bot owner is not a channel member");
+        if (input.requireRole && !input.requireRole.includes(ownerMember.role as "owner" | "admin"))
+          return deny(`Owner requires role ${input.requireRole.join("/")}`);
       }
       if (input.requireRole && !input.requireRole.includes(mine.role as "owner" | "admin"))
         return deny(`Requires role ${input.requireRole.join("/")}`);
@@ -180,8 +191,8 @@ export function createAuthority(db: Database, opts: { now?: () => number } = {})
   }
   /** Approve + execute stored exact args, consuming the approval once.
    * execute receives parsed stored args only — caller args are never trusted. */
-  function approve(id: string, approverId: string,
-    execute: (action: string, args: Record<string, unknown>) => unknown) {
+  const approve = db.transaction((id: string, approverId: string,
+    execute: (action: string, args: Record<string, unknown>, actorId: string) => unknown) => {
     const r = db.query("SELECT * FROM approval_requests WHERE id=?").get(id) as any;
     if (!r) return { error: "Approval not found", status: 404 };
     if (r.approver_id !== approverId) {
@@ -189,25 +200,66 @@ export function createAuthority(db: Database, opts: { now?: () => number } = {})
       return { error: "Not the approver", status: 403 };
     }
     if (r.status !== "pending") return { error: `Approval already ${r.status}`, status: 409 };
-    if (now() > r.expires_at) {
+    if (now() >= r.expires_at) {
       db.query("UPDATE approval_requests SET status='expired' WHERE id=? AND status='pending'").run(id);
       audit(approverId, r.approver_id, "approval.expired", id);
       return { error: "Approval expired", status: 410 };
     }
     const args = JSON.parse(r.args_json);
     if (argsHash(args) !== r.args_hash) return { error: "Approval args tampered", status: 409 };
-    // Atomic consume: only one caller can flip pending -> consumed.
+    const requester = principal(r.requested_by);
+    const denied = (reason: string) => {
+      db.query("UPDATE approval_requests SET status='failed',decided_by=?,decided_at=?,result_json=? WHERE id=?")
+        .run(approverId, now(), JSON.stringify({ error: reason }), id);
+      audit(r.requested_by, approverId, "approval.denied", id, { action: r.action, reason });
+      return { error: reason, status: 403 };
+    };
+    const approver = principal(approverId);
+    if (!requester || requester.owner_id !== approverId || (approver && approver.type !== "human"))
+      return denied("Requester no longer belongs to the approver");
+    let channelId = r.action === "channel.create" ? null : args.channelId ?? null;
+    if (r.action === "task.delete") {
+      const task = typeof args.taskId === "string"
+        ? db.query("SELECT channel_id FROM tasks WHERE id=?").get(args.taskId) as { channel_id: string | null } | null
+        : null;
+      if (!task) return denied("Task no longer exists");
+      channelId = task.channel_id;
+    }
+    if (channelId !== r.channel_id || (channelId !== null && (typeof channelId !== "string" || !channelId)) ||
+        (r.action === "channel.delete" && channelId === null))
+      return denied("Approval target no longer matches");
+    const requireRole = roleFor(r.action);
+    let actorId = requester.id;
+    if (requester.type === "bot_internal" && tierOf(r.action) === 3) {
+      if (db.query("SELECT 1 FROM bot_settings WHERE key IN ('kill:global',?) AND value='1'").get(`kill:${requester.id}`))
+        return denied("Bot is stopped");
+      const check = authorize({ actorId, action: r.action, channelId, requireRole });
+      if (!check.allow) return denied(check.reason);
+    } else if (requester.type === "bot_external" && COMPANION_SUGGESTIONS.has(r.action)) {
+      if (r.action === "task.create" && channelId === null) return denied("Companion task needs an allowed channel");
+      const active = db.query("SELECT 1 FROM companions WHERE id=? AND owner_id=? AND revoked_at IS NULL")
+        .get(requester.id, approverId);
+      const check = authorize({ actorId: requester.id, action: "channel.read", channelId });
+      if (!active || !check.allow || (channelId !== null && !db.query(
+        "SELECT 1 FROM companion_channels WHERE companion_id=? AND channel_id=?").get(requester.id, channelId)))
+        return denied("Companion no longer has access");
+      actorId = approverId;
+    } else return denied("Requester cannot execute this approval");
+    const check = authorize({ actorId: approverId, action: r.action, channelId, requireRole });
+    if (!check.allow) return denied(check.reason);
     const claimed = db.query(`UPDATE approval_requests
       SET status='consumed', decided_by=?, decided_at=?, consumed_at=?
-      WHERE id=? AND status='pending' AND expires_at>? RETURNING id`)
-      .get(approverId, now(), now(), id, now()) as any;
-    if (!claimed) return { error: "Approval already consumed", status: 409 };
+      WHERE id=? AND status='pending' AND expires_at>?`)
+      .run(approverId, now(), now(), id, now());
+    if (!claimed.changes) return { error: "Approval expired", status: 410 };
     try {
-      const result = execute(r.action, args);
-      db.query("UPDATE approval_requests SET result_json=? WHERE id=?")
-        .run(JSON.stringify(result ?? null), id);
-      audit(r.requested_by, approverId, "approval.consumed", id, { action: r.action, args, result });
-      return { approval: getApproval(id)!, result };
+      return db.transaction(() => {
+        const result = execute(r.action, args, actorId);
+        db.query("UPDATE approval_requests SET result_json=? WHERE id=?")
+          .run(JSON.stringify(result ?? null), id);
+        audit(r.requested_by, approverId, "approval.consumed", id, { action: r.action, args, result });
+        return { approval: getApproval(id)!, result };
+      })();
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e);
       db.query("UPDATE approval_requests SET status='failed', result_json=? WHERE id=?")
@@ -215,13 +267,13 @@ export function createAuthority(db: Database, opts: { now?: () => number } = {})
       audit(r.requested_by, approverId, "approval.failed", id, { action: r.action, reason });
       return { error: reason, status: 422 };
     }
-  }
-  function reject(id: string, approverId: string) {
+  }).immediate;
+  const reject = db.transaction((id: string, approverId: string) => {
     const r = db.query("SELECT * FROM approval_requests WHERE id=?").get(id) as any;
     if (!r) return { error: "Approval not found", status: 404 };
     if (r.approver_id !== approverId) return { error: "Not the approver", status: 403 };
     if (r.status !== "pending") return { error: `Approval already ${r.status}`, status: 409 };
-    if (now() > r.expires_at) {
+    if (now() >= r.expires_at) {
       db.query("UPDATE approval_requests SET status='expired' WHERE id=?").run(id);
       return { error: "Approval expired", status: 410 };
     }
@@ -229,7 +281,7 @@ export function createAuthority(db: Database, opts: { now?: () => number } = {})
       .run(approverId, now(), id);
     audit(r.requested_by, approverId, "approval.rejected", id, { action: r.action });
     return { approval: getApproval(id)! };
-  }
+  }).immediate;
 
   return { authorize, ensurePrincipal, principal, scopesOf, audit,
     requestApproval, getApproval, listApprovals, approve, reject, APPROVAL_TTL_MS };

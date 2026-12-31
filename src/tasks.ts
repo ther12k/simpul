@@ -38,7 +38,7 @@ export function createTasks(db: Database, authority: Authority, opts: { now?: ()
   migrateTasks(db);
   const now = opts.now ?? Date.now;
   const err = (error: string, status: number) => ({ error, status });
-  const userExists = (id: string) => db.query("SELECT id FROM users WHERE id=?").get(id) !== null;
+  const userExists = (id: string) => id !== "system:deleted" && db.query("SELECT id FROM users WHERE id=?").get(id) !== null;
   const isMember = (channelId: string, userId: string) =>
     db.query("SELECT 1 FROM channel_members WHERE channel_id=? AND user_id=?").get(channelId, userId) !== null;
 
@@ -52,8 +52,8 @@ export function createTasks(db: Database, authority: Authority, opts: { now?: ()
   });
   const raw = (id: string) => db.query("SELECT * FROM tasks WHERE id=?").get(id) as any;
   const canAccess = (r: any, actorId: string) =>
-    r.created_by === actorId || r.assignee_id === actorId ||
-    (r.channel_id !== null && isMember(r.channel_id, actorId));
+    r.channel_id !== null ? isMember(r.channel_id, actorId) :
+      r.created_by === actorId || r.assignee_id === actorId;
 
   function createTask(input: {
     actorId: string; channelId?: string | null; title: string; description?: string;
@@ -91,12 +91,13 @@ export function createTasks(db: Database, authority: Authority, opts: { now?: ()
     const decision = authority.authorize({ actorId, action: "task.list", channelId: filter.channelId ?? null });
     if (!decision.allow) return err(decision.reason, 403);
     const rows = db.query(`SELECT * FROM tasks WHERE
-      (created_by=? OR assignee_id=? OR (channel_id IS NOT NULL AND EXISTS
-        (SELECT 1 FROM channel_members m WHERE m.channel_id=tasks.channel_id AND m.user_id=?)))
+      ((channel_id IS NULL AND (created_by=? OR assignee_id=?)) OR (channel_id IS NOT NULL AND EXISTS
+        (SELECT 1 FROM channel_members m WHERE m.channel_id=tasks.channel_id AND m.user_id=?)
+        AND (? IS NULL OR EXISTS (SELECT 1 FROM channel_members m WHERE m.channel_id=tasks.channel_id AND m.user_id=?))))
       ${filter.channelId ? "AND channel_id=?" : ""} ${filter.assigneeId ? "AND assignee_id=?" : ""}
       ${filter.status ? "AND status=?" : ""}
       ORDER BY (due_at IS NULL), due_at, created_at LIMIT 200`)
-      .all(actorId, actorId, actorId,
+      .all(actorId, actorId, actorId, authority.principal(actorId)?.owner_id ?? null, authority.principal(actorId)?.owner_id ?? null,
         ...(filter.channelId ? [filter.channelId] : []),
         ...(filter.assigneeId ? [filter.assigneeId] : []),
         ...(filter.status ? [filter.status] : [])) as any[];
@@ -107,6 +108,8 @@ export function createTasks(db: Database, authority: Authority, opts: { now?: ()
     const r = raw(id);
     if (!r) return err("Task not found", 404);
     if (!canAccess(r, actorId)) return err("Not allowed", 403);
+    const decision = authority.authorize({ actorId, action: "task.read", channelId: r.channel_id });
+    if (!decision.allow) return err(decision.reason, 403);
     return { task: row(r) };
   }
 

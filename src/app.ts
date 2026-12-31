@@ -9,6 +9,7 @@ import { createAuthority } from "./authority";
 import { createTasks } from "./tasks";
 import { createDocs, MAX_DOC_BYTES } from "./docs";
 import { createAttach, type AttachOpts } from "./attach";
+import { drainFileDeletions } from "./retention";
 
 export const LUGAS_PIN = "fde54d6303853479cc5f5a28da2383538c5a8b32";
 
@@ -93,30 +94,29 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
   const docs = createDocs(db, hub, authority);
   const attach = createAttach(db, channels, authority, attachOpts);
   const bot = createBot(db, channels, { ...botOpts, authority, tasks, docs,
-    adapterFor: botOpts.adapter ? undefined : (ownerId) => attach.adapterFor(ownerId) });
+    adapterFor: botOpts.adapterFor ?? (botOpts.adapter ? undefined : attach.adapterFor) });
+  channels.onMessagePosted(bot.enqueueForMessage);
   /** Execute an approved Tier3 action with its stored exact args only. */
-  const executeApproved = (action: string, args: Record<string, unknown>) => {
+  const executeApproved = (action: string, args: Record<string, unknown>, actorId: string) => {
     if (action === "channel.delete") {
       const r = channels.deleteChannel(String(args.channelId ?? ""));
       if ("error" in r) throw new Error(r.error);
       return r;
     }
     if (action === "task.delete") {
-      const r = tasks.deleteTask(String(args.actorId ?? ""), String(args.taskId ?? ""));
+      const r = tasks.deleteTask(actorId, String(args.taskId ?? ""));
       if ("error" in r) throw new Error(r.error);
       return r;
     }
     if (action === "channel.create") { // companion suggestion, owner approved
-      const r = channels.createChannel({ kind: (args.kind as any) ?? "channel",
-        name: String(args.name ?? ""), topic: args.topic as string | undefined,
-        creatorId: String(args.approverId ?? args.suggestedBy ?? ""),
-        memberIds: (args.memberIds as string[] | undefined) ?? [] });
+      const input = createChannelBody.parse({ ...args, kind: args.kind ?? "channel" });
+      const r = channels.createChannel({ ...input, creatorId: actorId });
       if ("error" in r) throw new Error(r.error);
       return { channelId: r.channel.id };
     }
     if (action === "task.create") {
-      const r = tasks.createTask({ actorId: String(args.approverId ?? ""),
-        channelId: (args.channelId as string) ?? null, title: String(args.title ?? "") });
+      const input = taskBody.parse(args);
+      const r = tasks.createTask({ ...input, actorId, description: input.description ?? undefined });
       if ("error" in r) throw new Error(r.error);
       return { taskId: r.task.id };
     }
@@ -126,6 +126,10 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
     problem(r.status!, { title: r.error!, status: r.status! });
   const { passkeys, sessions, csrf, authRate } = auth;
   return defineApp({
+  services: { startBotWorker: (intervalMs?: number) => {
+    drainFileDeletions(db, docs.dir);
+    return bot.startWorker(intervalMs);
+  } },
   routes: {
     "/": route({
       handler: () =>
@@ -344,12 +348,13 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
         params: channelParams,
         query: z.object({
           after: z.coerce.number().int().min(0).optional(),
+          before: z.coerce.number().int().positive().optional(),
           limit: z.coerce.number().int().min(1).max(200).optional(),
         }),
         handler: (ctx) => {
           const result = channels.listMessages(ctx.params.id, ctx.session!.data.userId, ctx.query);
           if ("error" in result) return fail(result);
-          return json(200, { messages: result.messages });
+          return json(200, result);
         },
       }),
       POST: route({
@@ -364,10 +369,6 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
             idempotencyKey: body.idempotencyKey ?? headerKey,
           });
           if ("error" in result) return fail(result);
-          if (!result.replayed) {
-            bot.ensureBot(ctx.session!.data.userId);
-            for (const j of bot.enqueueForMessage(result.message)) void bot.runJob(j.jobId);
-          }
           return json(result.replayed ? 200 : 201, { message: result.message, replayed: result.replayed });
         },
       }),
@@ -399,7 +400,11 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
     "/api/bot": {
       GET: route({
         before: [sessions.guard()],
-        handler: (ctx) => json(200, { bot: bot.ensureBot(ctx.session!.data.userId) }),
+        handler: (ctx) => {
+          const id = ctx.session!.data.userId;
+          return json(200, { bot: bot.ensureBot(id), personalKilled: bot.killSetting(`bot:${id}`),
+            globalKilled: bot.killSetting("global") });
+        },
       }),
     },
     "/api/bot/kill": {
@@ -452,8 +457,9 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
         before: [csrf, sessions.guard()],
         params: channelParams,
         handler: (ctx) => {
-          const r = authority.approve(ctx.params.id, ctx.session!.data.userId, (a, args) => executeApproved(a, { ...args, approverId: ctx.session!.data.userId }));
+          const r = authority.approve(ctx.params.id, ctx.session!.data.userId, executeApproved);
           if ("error" in r) return problem(r.status!, { title: r.error, status: r.status! });
+          if (r.approval.action === "channel.delete") drainFileDeletions(db, docs.dir);
           return json(200, { approval: r.approval, result: r.result });
         },
       }),
@@ -677,8 +683,10 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
       GET: route({ handler: (ctx) => {
         const c = attach.authenticateCompanion(ctx.request.headers.get("authorization"));
         if (!c) return problem(401, { title: "Companion token required", status: 401 });
+        const decision = authority.authorize({ actorId: c.id, action: "channel.list" });
+        if (!decision.allow) return problem(403, { title: decision.reason, status: 403 });
         return json(200, { channels: channels.listChannels(c.id)
-          .filter((ch: any) => c.channelIds.includes(ch.id)) });
+          .filter((ch) => c.channelIds.includes(ch.id) && channels.isMember(ch.id, c.ownerId)) });
       } }),
     },
     "/api/companion/action": {
@@ -690,10 +698,6 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
           if (!c) return problem(401, { title: "Companion token required", status: 401 });
           const body = ctx.body as { action: string; args?: Record<string, unknown> };
           const r = attach.companionAction(c, body.action, body.args ?? {});
-          if (r.status === 201) { // companion mention may trigger internal bot
-            const msg = (r.body as any).message;
-            if (msg) for (const j of bot.enqueueForMessage(msg)) void bot.runJob(j.jobId);
-          }
           return json(r.status as 200, r.body);
         } }),
     },
@@ -730,6 +734,7 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
         before: [sessions.guard()],
         handler: (ctx) => {
           const userId = ctx.session!.data.userId;
+          const sessionCurrent = auth.sessionCheck(ctx.request, userId);
           const url = new URL(ctx.request.url);
           const headerCursor = Number(ctx.request.headers.get("last-event-id") ?? NaN);
           const queryCursor = Number(url.searchParams.get("lastEventId") ?? NaN);
@@ -738,26 +743,60 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
             : Number.isFinite(queryCursor) && queryCursor >= 0 ? Math.floor(queryCursor) : 0;
           return sse({
             heartbeatMs: 15_000,
+            queueByteLimit: 128 * 1024,
             start: (writer) => {
               writer.retry(3000);
-              // Subscribe first, buffer live events, replay durable ones,
-              // then flush buffer past the replay cursor: no gap, no dup.
-              const buffered: import("./events").StreamEvent[] = [];
-              let replaying = true;
-              const send = (e: import("./events").StreamEvent) =>
-                writer.send({ id: String(e.id), event: e.type, data: e });
+              let last = cursor, highWater = cursor;
+              let ready = false, pumping = false, closed = false;
+              // Live events wake the same durable reader, without an unbounded live buffer.
+              const pump = async () => {
+                if (closed || pumping) return;
+                pumping = true;
+                try {
+                  do {
+                    const through = highWater;
+                    const page = hub.replay(userId, last, 500, through);
+                    for (const event of page) {
+                      if (!sessionCurrent()) { writer.close(); return; }
+                      if (hub.canSee(userId, event) && !await writer.sendAwait({
+                        id: String(event.id), event: event.type, data: event,
+                      })) { writer.close(); return; }
+                      last = event.id;
+                    }
+                    if (page.length < 500) last = Math.max(last, through);
+                    if (!ready && last >= replayThrough) {
+                      ready = true;
+                      if (!await writer.sendAwait({ event: "ready", data: { ok: true, cursor: last } })) return;
+                    }
+                  } while (!closed && last < highWater);
+                } catch (error) {
+                  console.error("SSE replay:", error);
+                  writer.close();
+                } finally { pumping = false; }
+              };
               const unsubscribe = hub.subscribe(userId, (e) => {
-                if (replaying) buffered.push(e); else send(e);
+                if (!sessionCurrent()) { writer.close(); return; }
+                highWater = Math.max(highWater, e.id);
+                queueMicrotask(() => void pump());
               });
-              let last = cursor;
-              for (const e of hub.replay(userId, cursor)) { send(e); last = e.id; }
-              for (const e of buffered) if (e.id > last) { send(e); last = e.id; }
-              replaying = false;
-              writer.send({ event: "ready", data: { ok: true, cursor: last } });
-              return unsubscribe;
+              const replayThrough = highWater = Math.max(cursor, hub.latestId());
+              queueMicrotask(() => void pump());
+              const check = setInterval(() => {
+                if (!sessionCurrent()) { writer.close(); return; }
+                highWater = Math.max(highWater, hub.latestId());
+                if (last < highWater) void pump();
+              }, 1000);
+              check.unref();
+              return () => { closed = true; clearInterval(check); unsubscribe(); };
             },
           });
         },
+      }),
+    },
+    "/api/events/cursor": {
+      GET: route({
+        before: [sessions.guard()],
+        handler: () => json(200, { cursor: hub.latestId() }),
       }),
     },
     "/api/upload": {
