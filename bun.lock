@@ -5,7 +5,7 @@
     "": {
       "name": "simpul",
       "dependencies": {
-        "lugas": "github:ther12k/lugas#de6e6529150ff21b3562cf881ce79a76048018c1",
+        "lugas": "github:ther12k/lugas#fde54d6303853479cc5f5a28da2383538c5a8b32",
         "react": "^19.2.0",
         "react-dom": "^19.2.0",
         "zod": "^4.4.3",
@@ -71,7 +71,7 @@
 
     "csstype": ["csstype@3.2.4", "", {}, "sha512-PoKaoPzQapnEoqUSnHx1u6W6ku8CVEgKsnpmmzU3m1nwkidpPBQ8V/Zq2+bWNrsOKoKLwTGdbx6xF7BXP1zLVQ=="],
 
-    "lugas": ["lugas@github:ther12k/lugas#de6e652", { "bin": { "lugas": "./dist/cli/main.js" } }, "ther12k-lugas-de6e652", "sha512-QO9EvwY7/8LummbOZGVokjo9Sw74A8nauxhpoYyZ/rfewdhFMfA7AeWzypSpss9f0/ul3xEqfLvQXZx0ut8tJA=="],
+    "lugas": ["lugas@github:ther12k/lugas#fde54d6", { "bin": { "lugas": "./dist/cli/main.js" } }, "ther12k-lugas-fde54d6", "sha512-2Nd8Idv29PEGUzW3iQluZDeh+NKBqLaFwvy1maDq+w163JgAz10VLsPXx9mrVLnF3gDoChfvt35loDVzLJTg2w=="],
 
     "react": ["react@19.3.1", "", {}, "sha512-QNhWdt7nrgVWWQG58QuGsAR3jv3Hbe4mb4vz7w2csnHavciZJgda1CPNaldF6eVxv90ud3jUXpKlHL69gO38yw=="],
 
