@@ -11,7 +11,7 @@ export type MemberRole = "owner" | "admin" | "member";
 
 export type Channel = {
   id: string; kind: ChannelKind; name: string | null; topic: string | null;
-  createdBy: string; createdAt: number; myRole: MemberRole; unread: number;
+  createdBy: string; createdAt: number; myRole: MemberRole; unread: number; unreadThreads: Record<number, number>;
 };
 export type Message = {
   id: number; channelId: string; authorId: string; authorName: string;
@@ -68,12 +68,37 @@ export function migrateChannels(db: Database): void {
       INSERT INTO messages_fts(rowid, body) VALUES (new.id, new.body);
     END;
   `);
+  db.transaction(() => {
+    if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_reads'").get()) return;
+    db.exec(`
+      CREATE TABLE thread_reads (
+        channel_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        parent_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        last_read_message_id INTEGER NOT NULL,
+        PRIMARY KEY (channel_id, user_id, parent_id),
+        FOREIGN KEY (channel_id, user_id) REFERENCES channel_members(channel_id, user_id) ON DELETE CASCADE
+      );
+      CREATE INDEX thread_reads_parent ON thread_reads(parent_id);
+      -- Keep replies that were already read under the old shared cursor read.
+      INSERT INTO thread_reads
+      SELECT m.channel_id, m.user_id, msg.parent_id, MAX(msg.id)
+      FROM channel_members m JOIN messages msg ON msg.channel_id = m.channel_id
+      WHERE msg.parent_id IS NOT NULL AND msg.id <= m.last_read_message_id
+      GROUP BY m.channel_id, m.user_id, msg.parent_id;
+    `);
+  }).immediate();
 }
 
-const channelRow = (r: any): Channel => ({
-  id: r.id, kind: r.kind, name: r.display_name, topic: r.topic,
-  createdBy: r.created_by, createdAt: r.created_at, myRole: r.my_role, unread: r.unread ?? 0,
-});
+const channelRow = (r: any): Channel => {
+  const { 0: unreadTimeline = 0, ...unreadThreads } = JSON.parse(r.unread_by_parent) as Record<number, number>;
+  return {
+    id: r.id, kind: r.kind, name: r.display_name, topic: r.topic,
+    createdBy: r.created_by, createdAt: r.created_at, myRole: r.my_role,
+    unread: Object.values(unreadThreads).reduce((sum, n) => sum + n, unreadTimeline),
+    unreadThreads,
+  };
+};
 
 export function createChannels(db: Database, hub?: EventHub) {
   migrateChannels(db);
@@ -91,8 +116,15 @@ export function createChannels(db: Database, hub?: EventHub) {
         CASE WHEN c.kind = 'dm' THEN (SELECT u.name FROM channel_members peer
           JOIN users u ON u.id = peer.user_id WHERE peer.channel_id = c.id AND peer.user_id != m.user_id
           LIMIT 1) ELSE c.name END AS display_name,
-        (SELECT COUNT(*) FROM messages msg WHERE msg.channel_id = c.id
-           AND msg.id > m.last_read_message_id AND msg.author_id != m.user_id) AS unread
+        (SELECT json_group_object(parent, total) FROM (
+          SELECT COALESCE(msg.parent_id, 0) AS parent, COUNT(*) AS total
+          FROM messages msg
+          LEFT JOIN thread_reads t ON t.channel_id = c.id AND t.user_id = m.user_id AND t.parent_id = msg.parent_id
+          WHERE msg.channel_id = c.id AND msg.author_id != m.user_id
+            AND msg.id > CASE WHEN msg.parent_id IS NULL THEN m.last_read_message_id
+                              ELSE COALESCE(t.last_read_message_id, 0) END
+          GROUP BY msg.parent_id
+        )) AS unread_by_parent
       FROM channels c JOIN channel_members m ON m.channel_id = c.id AND m.user_id = ?`;
   const getChannel = (channelId: string, userId: string): Channel | null => {
     const row = db.query(`${channelSelect} WHERE c.id = ?`).get(userId, channelId) as any;
@@ -287,25 +319,32 @@ export function createChannels(db: Database, hub?: EventHub) {
     return { parent, replies: rows.map(messageRow) };
   }
 
-  function markRead(channelId: string, userId: string, messageId?: number) {
+  // The acknowledged message selects the cursor; omitting it marks only the timeline.
+  const markRead = db.transaction((channelId: string, userId: string, messageId?: number) => {
     if (!channelExists(channelId)) return { error: "Channel not found", status: 404 };
     const mine = membership(channelId, userId);
     if (!mine) return { error: "Not a member", status: 403 };
-    let target = messageId;
-    if (target === undefined) {
-      const row = db.query("SELECT COALESCE(MAX(id),0) AS id FROM messages WHERE channel_id = ?")
-        .get(channelId) as { id: number };
-      target = row.id;
+    const message = messageId === undefined
+      ? db.query("SELECT COALESCE(MAX(id),0) AS id, NULL AS parent_id FROM messages WHERE channel_id = ? AND parent_id IS NULL")
+        .get(channelId) as { id: number; parent_id: null }
+      : db.query("SELECT id, parent_id FROM messages WHERE id = ? AND channel_id = ?")
+        .get(messageId, channelId) as { id: number; parent_id: number | null } | null;
+    if (!message) return { error: "Message not in this channel", status: 422 };
+
+    let next: number;
+    if (message.parent_id !== null) {
+      const row = db.query(`INSERT INTO thread_reads VALUES (?, ?, ?, ?)
+        ON CONFLICT (channel_id, user_id, parent_id) DO UPDATE
+        SET last_read_message_id = MAX(thread_reads.last_read_message_id, excluded.last_read_message_id)
+        RETURNING last_read_message_id`).get(channelId, userId, message.parent_id, message.id) as { last_read_message_id: number };
+      next = row.last_read_message_id;
     } else {
-      const msg = db.query("SELECT id FROM messages WHERE id = ? AND channel_id = ?")
-        .get(target, channelId);
-      if (!msg) return { error: "Message not in this channel", status: 422 };
+      next = Math.max(mine.last_read_message_id, message.id);
+      db.query("UPDATE channel_members SET last_read_message_id = ? WHERE channel_id = ? AND user_id = ?")
+        .run(next, channelId, userId);
     }
-    const next = Math.max(mine.last_read_message_id, target);
-    db.query("UPDATE channel_members SET last_read_message_id = ? WHERE channel_id = ? AND user_id = ?")
-      .run(next, channelId, userId);
-    return { lastReadMessageId: next, unread: getChannel(channelId, userId)!.unread };
-  }
+    return { lastReadMessageId: next, parentId: message.parent_id, unread: getChannel(channelId, userId)!.unread };
+  }).immediate;
 
   function search(userId: string, query: string, channelId?: string) {
     if (channelId) {

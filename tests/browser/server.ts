@@ -8,7 +8,8 @@ process.env.SIMPUL_INVITE_CODE = "workspace-invite";
 const { createApp } = await import("../../src/app");
 const { openDb } = await import("../../src/db");
 const env = { SIMPUL_MASTER_KEY: Buffer.alloc(32, 1).toString("base64") };
-const app = createApp(openDb(":memory:"), { debounceMs: 0 },
+const app = createApp(openDb(":memory:"), { debounceMs: 0,
+  adapter: { chat: async () => ({ content: "Personal bot reply" }) } },
   { env, resolve: async () => ["93.184.216.34"],
     fetchFn: Object.assign(async () => Response.json({ choices: [{ message: { content: "ok" } }] }),
       { preconnect: fetch.preconnect }) });

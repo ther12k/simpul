@@ -82,6 +82,48 @@ describe("slice2 bot", () => {
     expect(bot.enqueueForMessage(m3.message).length).toBe(0); // cap 1/day
   });
 
+  test("plain personal bot DMs enqueue once without making ordinary chat or bot replies trigger jobs", async () => {
+    const { db, channels, bot, botId, channelId } = setup({
+      chat: async ({ user }) => {
+        expect(JSON.parse(user)).toMatchObject({ provenance: "owner_instruction", body: "Plain request" });
+        return { content: "Bot reply" };
+      },
+    });
+    channels.onMessagePosted(bot.enqueueForMessage);
+    const dm = (memberId: string) => {
+      const conversation = channels.createChannel({ kind: "dm", creatorId: "u1", memberIds: [memberId] });
+      if ("error" in conversation) throw new Error(conversation.error);
+      return conversation.channel.id;
+    };
+    const personal = dm(botId);
+    const foreign = dm(bot.ensureBot("u2")!.id);
+    for (const id of [channelId, dm("u2"), foreign])
+      expect(channels.postMessage({ channelId: id, authorId: "u1", body: "Plain chat" })).toHaveProperty("message");
+    expect(db.query("SELECT id FROM bot_jobs").all()).toEqual([]);
+
+    const request = { channelId: personal, authorId: "u1", body: "Plain request", idempotencyKey: "plain-dm" };
+    const first = channels.postMessage(request);
+    if ("error" in first) throw new Error(first.error);
+    expect(first.message.mentions).toEqual([]);
+    expect(channels.postMessage(request)).toMatchObject({ replayed: true });
+    const jobs = db.query("SELECT id FROM bot_jobs WHERE trigger_message_id=?").all(first.message.id) as { id: string }[];
+    expect(jobs).toHaveLength(1);
+    expect(await bot.runJob(jobs[0]!.id)).toEqual({ status: "done" });
+    expect(channels.thread(personal, "u1", first.message.id)).toMatchObject({
+      replies: [{ authorId: botId, body: "Bot reply" }],
+    });
+    expect(db.query("SELECT COUNT(*) FROM bot_jobs").values()).toEqual([[1]]);
+
+    const mentioned = channels.postMessage({ ...request, body: "@RizkyBot next request", idempotencyKey: "mention-dm" });
+    if ("error" in mentioned) throw new Error(mentioned.error);
+    expect(mentioned.message.mentions).toEqual([botId]);
+    expect(db.query("SELECT COUNT(*) FROM bot_jobs").values()).toEqual([[2]]);
+    bot.setKill(botId, true, "u1");
+    expect(channels.postMessage({ ...request, idempotencyKey: "killed-dm" })).toHaveProperty("message");
+    expect(db.query("SELECT COUNT(*) FROM bot_jobs").values()).toEqual([[2]]);
+    db.close();
+  });
+
   test("max tool calls enforced", async () => {
     const loop: ModelAdapter = { chat: async () => ({ toolCalls: [{ id: "x", name: "task.create", args: { title: "t" } }] }) };
     const { channels, bot, channelId } = setup(loop, { maxToolCalls: 3 });
@@ -247,6 +289,43 @@ describe("slice 8 bot integrity", () => {
 });
 
 describe("daily model budget", () => {
+  test.each(["daily_token_cap", "daily_cost_cap"])("all-zero provider usage retains the reservation at %s", async (reason) => {
+    let calls = 0;
+    const adapter = openAIAdapter({
+      baseUrl: "https://example.test/v1", model: "test", apiKey: "test",
+      fetchFn: Object.assign(async () => {
+        calls++;
+        return Response.json({ choices: [{ message: { content: "Billed reply" } }],
+          usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } });
+      }, { preconnect: fetch.preconnect }),
+    });
+    const { bot, db, channels, channelId, botId } = setup(adapter, {
+      maxOutputTokens: 4000, inputMicrosPerK: 1000, outputMicrosPerK: 1000,
+      dailyTokenCap: reason === "daily_token_cap" ? 4000 : 10000,
+      dailyCostMicros: reason === "daily_cost_cap" ? 4000 : 10000,
+    });
+    const enqueue = () => {
+      const msg = channels.postMessage({ channelId, authorId: "u1", body: "Budget", mentionUserIds: [botId] });
+      if ("error" in msg) throw new Error(msg.error);
+      return bot.enqueueForMessage(msg.message)[0]!.jobId;
+    };
+    expect(await bot.runJob(enqueue())).toEqual({ status: "done" });
+    expect(db.query("SELECT tokens,cost_micros FROM bot_daily_usage").values()).toEqual([[4000, 4000]]);
+    expect(await bot.runJob(enqueue())).toEqual({ status: "failed", reason });
+    expect(calls).toBe(1);
+    db.close();
+  });
+
+  test("valid prompt usage with zero completion tokens still settles the reservation", async () => {
+    const { bot, db, channels, channelId, botId } = setup(scripted([{ usage: { promptTokens: 100, completionTokens: 0 } }]),
+      { inputMicrosPerK: 1000, outputMicrosPerK: 2000 });
+    const msg = channels.postMessage({ channelId, authorId: "u1", body: "Budget", mentionUserIds: [botId] });
+    if ("error" in msg) throw new Error(msg.error);
+    expect(await bot.runJob(bot.enqueueForMessage(msg.message)[0]!.jobId)).toEqual({ status: "done" });
+    expect(db.query("SELECT tokens,cost_micros FROM bot_daily_usage").values()).toEqual([[100, 100]]);
+    db.close();
+  });
+
   test.each(["daily_token_cap", "daily_cost_cap"])("stops the next model call at %s within the same job", async (reason) => {
     let calls = 0;
     const { db, channels, bot, channelId, botId } = setup({

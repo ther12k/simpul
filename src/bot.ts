@@ -192,12 +192,19 @@ export function createBot(db: Database, channels: Channels, opts: BotOpts = {}) 
   const botOwner = (botId: string) =>
     (db.query("SELECT owner_id FROM principals WHERE id=? AND type='bot_internal'").get(botId) as any)?.owner_id as string | undefined;
 
-  /** Mention trigger -> durable job. Guards applied here, audited. */
+  /** Mentions and messages to one's personal bot in a DM share the same queue and guards. */
   const enqueueForMessage = db.transaction((message: Message): { jobId: string }[] => {
     const out: { jobId: string }[] = [];
     const authorHop = (db.query("SELECT hop FROM bot_message_hops WHERE message_id=?")
       .get(message.id) as any)?.hop as number | undefined;
-    for (const uid of message.mentions) {
+    const targets = new Set(message.mentions);
+    const dmBot = db.query(`SELECT p.id FROM channels c
+      JOIN channel_members m ON m.channel_id=c.id
+      JOIN principals p ON p.id=m.user_id AND p.type='bot_internal'
+      WHERE c.id=? AND c.kind='dm' AND p.owner_id=? AND p.id!=?`)
+      .get(message.channelId, message.authorId, message.authorId) as { id: string } | null;
+    if (dmBot) targets.add(dmBot.id);
+    for (const uid of targets) {
       const ownerId = botOwner(uid);
       if (!ownerId) continue; // human mention, not a bot trigger
       if (!db.query("INSERT OR IGNORE INTO bot_job_triggers VALUES (?,?)").run(uid, message.id).changes) continue;

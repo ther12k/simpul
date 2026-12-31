@@ -28,6 +28,10 @@ async function createChannel(page: Page, name: string, memberIds?: string[]) {
   return channel.id as string;
 }
 
+const write = (client: Page, path: string, data: unknown) => client.request.post(path, {
+  data, headers: { origin: new URL(client.url()).origin },
+});
+
 test("desktop workspace search, members, agent settings, BYOK and companion lifecycle", async ({ page }) => {
   await page.goto("/");
   await passkey(page);
@@ -80,6 +84,15 @@ test("desktop workspace search, members, agent settings, BYOK and companion life
   await expect(page.getByText("Scout · Revoked")).toBeVisible();
   await expect(page.getByLabel("Companion token")).toHaveCount(0);
   await expect(page.getByText("companion.revoked", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Chat", exact: true }).click();
+  await page.getByRole("button", { name: "Conversation panel" }).click();
+  await page.getByRole("button", { name: "Personal Bot", exact: true }).click();
+  await page.getByRole("button", { name: "Message bot", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "DesktopBot", exact: true })).toBeVisible();
+  await page.getByLabel("Message", { exact: true }).fill("Plain request without a mention");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await page.getByRole("button", { name: "1 reply 1 unread", exact: true }).click();
+  await expect(page.getByLabel("Thread messages").getByText("Personal bot reply")).toBeVisible();
 });
 
 test("hidden chat keeps unread messages and silent work updates refresh the current view", async ({ page, browser }) => {
@@ -94,9 +107,6 @@ test("hidden chat keeps unread messages and silent work updates refresh the curr
     await register(peer, "Teammate");
     const teammate = (await (await peer.request.get("/api/auth/status")).json()).user;
     const channelId = await createChannel(page, "review-room", [teammate.id]);
-    const write = (client: Page, path: string, data: unknown) => client.request.post(path, {
-      data, headers: { origin: new URL(client.url()).origin },
-    });
     const unread = async () => {
       const rows = (await (await page.request.get("/api/channels")).json()).channels;
       return rows.find((c: { id: string }) => c.id === channelId).unread;
@@ -131,6 +141,25 @@ test("hidden chat keeps unread messages and silent work updates refresh the curr
     await expect(page.getByText("No pending requests.")).toBeVisible();
     await page.getByRole("button", { name: "Approved", exact: true }).click();
     await expect(details.getByText("Approved", { exact: true })).toBeVisible();
+    for (const theme of ["Light", "Dark"]) {
+      await page.getByRole("button", { name: theme, exact: true }).click();
+      const approved = page.locator(".approval-status.consumed");
+      await expect(approved).toHaveCount(3); // Summary icon, queue row, request detail.
+      const neutral = theme === "Light" ? "rgb(26, 26, 26)" : "rgb(242, 242, 242)";
+      for (const chip of await approved.all()) {
+        await expect(chip).toHaveCSS("color", neutral);
+        const contrast = await chip.evaluate((node) => {
+          const luminance = (color: string) => color.match(/\d+/g)!.map(Number)
+            .map((value) => value / 255)
+            .map((value) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4)
+            .reduce((sum, value, i) => sum + value * [0.2126, 0.7152, 0.0722][i]!, 0);
+          const style = getComputedStyle(node);
+          const pair = [luminance(style.color), luminance(style.backgroundColor)].sort((a, b) => b - a);
+          return (pair[0]! + 0.05) / (pair[1]! + 0.05);
+        });
+        expect(contrast).toBeGreaterThanOrEqual(4.5);
+      }
+    }
     expect(await unread()).toBe(1);
 
     await rail.getByRole("button", { name: "Chat", exact: true }).click();
@@ -170,6 +199,165 @@ test("hidden chat keeps unread messages and silent work updates refresh the curr
   } finally {
     await peerContext.close();
   }
+});
+
+test("desktop keeps drafts scoped to each conversation and thread, even with a send in flight", async ({ page }) => {
+  await page.goto("/");
+  await passkey(page);
+  await register(page, "Draft Owner");
+  const alpha = await createChannel(page, "draft-alpha");
+  const beta = await createChannel(page, "draft-beta");
+  const { channel: dm } = await (await write(page, "/api/channels", {
+    kind: "dm", memberIds: [(await (await page.request.get("/api/bot")).json()).bot.id],
+  })).json();
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const composer = page.getByLabel("Message", { exact: true });
+  await button("draft-alpha").click();
+  for (const body of ["Thread A", "Thread B"])
+    expect((await write(page, `/api/channels/${alpha}/messages`, { body })).status()).toBe(201);
+  await composer.fill("alpha draft");
+  await button("draft-beta").click();
+  await expect(composer).toHaveValue("");
+  await composer.fill("beta draft");
+  await button(dm.name).click();
+  await expect(composer).toHaveValue("");
+  await composer.fill("DM draft");
+  await button("draft-alpha").click();
+  await expect(composer).toHaveValue("alpha draft");
+  const openThread = (root: string) => page.locator("article").filter({ hasText: root }).getByRole("button", { name: "Thread", exact: true }).click();
+  const reply = page.getByLabel("Reply in thread");
+  await openThread("Thread A");
+  await reply.fill("first thread draft");
+  await openThread("Thread B");
+  await expect(reply).toHaveValue("");
+  await reply.fill("second thread draft");
+  await button("Close thread").click();
+  await openThread("Thread A");
+  await expect(reply).toHaveValue("first thread draft");
+  await button("Close thread").click();
+
+  let notifySent = () => {};
+  let release = () => {};
+  const sent = new Promise<void>((resolve) => { notifySent = resolve; });
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const path = `**/api/channels/${alpha}/messages`;
+  await page.route(path, async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    const result = await route.fetch();
+    notifySent();
+    await released;
+    await route.fulfill({ response: result });
+  });
+  try {
+    await button("Send").click();
+    await sent;
+    await button("draft-beta").click();
+    await expect(composer).toHaveValue("beta draft");
+  } finally {
+    release();
+  }
+  await page.unrouteAll({ behavior: "wait" });
+  await expect(composer).toHaveValue("beta draft");
+  await button("draft-alpha").click();
+  await expect(composer).toHaveValue("");
+  await expect(page.getByLabel("Messages", { exact: true }).getByText("alpha draft", { exact: true })).toBeVisible();
+  await openThread("Thread B");
+  await expect(reply).toHaveValue("second thread draft");
+  await button(dm.name).click();
+  await expect(composer).toHaveValue("DM draft");
+  const betaHistory = await (await page.request.get(`/api/channels/${beta}/messages`)).json();
+  expect(betaHistory.messages).toEqual([]);
+});
+
+test("desktop marks only the displayed timeline and open thread as read", async ({ page, browser }) => {
+  await page.goto("/");
+  await passkey(page);
+  await register(page, "Thread Reader");
+  const context = await browser.newContext();
+  try {
+    const peer = await context.newPage();
+    await peer.goto(new URL(page.url()).origin);
+    await passkey(peer);
+    await register(peer, "Thread Author");
+    const author = (await (await peer.request.get("/api/auth/status")).json()).user;
+    const id = await createChannel(page, "thread-room", [author.id]);
+    const path = `/api/channels/${id}/messages`;
+    const add = async (body: string, parentId?: number) => {
+      const res = await write(peer, path, { body, parentId });
+      expect(res.status()).toBe(201);
+      return (await res.json()).message.id as number;
+    };
+    const first = await add("First visible root");
+    const second = await add("Second visible root");
+    await add("First collapsed reply", first);
+    await add("Second collapsed reply", second);
+    await add("Newer timeline item");
+    const messages = page.getByLabel("Messages", { exact: true });
+    await expect(messages.getByText("Newer timeline item")).toBeVisible();
+    await expect(messages.getByText(/collapsed reply/)).toHaveCount(0);
+    const unread = async () => (await (await page.request.get("/api/channels")).json()).channels.find((c: { id: string }) => c.id === id).unread;
+    await expect.poll(unread).toBe(2);
+    const channel = page.getByRole("button", { name: /^thread-room/ });
+    await expect(channel).toHaveText(/thread-room2/);
+    await page.reload();
+    await expect(channel).toHaveText(/thread-room2/);
+    const threadButton = (root: string) => messages.locator("article").filter({ hasText: root }).getByRole("button");
+    await expect(threadButton("First visible root")).toHaveAccessibleName("1 reply 1 unread");
+    await threadButton("First visible root").click();
+    await expect(page.getByLabel("Thread messages").getByText("First collapsed reply")).toBeVisible();
+    await expect.poll(unread).toBe(1);
+    await expect(threadButton("Second visible root")).toHaveAccessibleName("1 reply 1 unread");
+    await page.getByRole("button", { name: "Context", exact: true }).click();
+    await add("Reply while thread tab is hidden", first);
+    await expect(threadButton("First visible root")).toHaveAccessibleName("2 replies 1 unread");
+    await expect.poll(unread).toBe(2);
+    await page.getByRole("navigation", { name: "Conversation panel views" }).getByRole("button", { name: "Thread", exact: true }).click();
+    await expect.poll(unread).toBe(1);
+    await threadButton("Second visible root").click();
+    await expect.poll(unread).toBe(0);
+  } finally {
+    await context.close();
+  }
+});
+
+test("desktop workspace tasks span conversations while linked tasks stay in their conversation", async ({ page }) => {
+  await page.goto("/");
+  await passkey(page);
+  await register(page, "Task Owner");
+  const alpha = await createChannel(page, "tasks-alpha");
+  const beta = await createChannel(page, "tasks-beta");
+  const rail = page.getByRole("navigation", { name: "Desktop workspace views" });
+  const main = page.getByRole("main");
+  expect((await write(page, "/api/tasks", { title: "Alpha only", channelId: alpha })).status()).toBe(201);
+  expect((await write(page, "/api/tasks", { title: "Beta only", channelId: beta })).status()).toBe(201);
+  await page.getByRole("button", { name: "tasks-alpha", exact: true }).click();
+  await rail.getByRole("button", { name: "Tasks", exact: true }).click();
+  await expect(main.getByRole("heading", { name: "Workspace tasks" })).toBeVisible();
+  await expect(main.getByText("Alpha only")).toBeVisible();
+  await expect(main.getByText("Beta only")).toBeVisible();
+  await main.getByLabel("New task").fill("Workspace only");
+  const add = () => main.getByRole("button", { name: "Add task" }).click();
+  await add();
+  await expect(main.getByText("Workspace only")).toBeVisible();
+  await rail.getByRole("button", { name: "Chat", exact: true }).click();
+  const tabs = main.getByRole("navigation", { name: "Conversation views" });
+  await tabs.getByRole("button", { name: "Linked tasks 1" }).click();
+  await expect(main.getByRole("heading", { name: "Linked tasks" })).toBeVisible();
+  await expect(main.getByText("Alpha only")).toBeVisible();
+  await expect(main.getByText("Beta only")).toHaveCount(0);
+  await expect(main.getByText("Workspace only")).toHaveCount(0);
+  await main.getByLabel("New task").fill("Alpha from linked view");
+  await add();
+  await expect(tabs.getByRole("button", { name: "Linked tasks 2" })).toHaveAttribute("aria-current", "page");
+  await tabs.getByRole("button", { name: "Messages" }).click();
+  await main.getByRole("button", { name: "Conversation panel" }).click();
+  await page.getByRole("button", { name: "View linked tasks" }).click();
+  await expect(main.getByText("Alpha from linked view")).toBeVisible();
+  const { tasks } = await (await page.request.get("/api/tasks")).json();
+  expect(tasks).toEqual(expect.arrayContaining([
+    expect.objectContaining({ title: "Workspace only", channelId: null }),
+    expect.objectContaining({ title: "Alpha from linked view", channelId: alpha }),
+  ]));
 });
 
 test("mobile starts in chat, opens tasks and docs as separate views, and logout clears the workspace", async ({ page }) => {

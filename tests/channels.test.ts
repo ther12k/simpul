@@ -2,6 +2,9 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createChannels } from "../src/channels";
+import { migrateAuth } from "../src/auth";
+import { migrateEvents } from "../src/events";
 import { authHeaders, registerPasskey } from "./helpers/authenticator";
 
 process.env.SIMPUL_INVITE_CODE = "test-invite";
@@ -171,6 +174,36 @@ describe("slice 1a channels/messages", () => {
     expect(mine.channels.find((c: any) => c.id === dm.id).unread).toBe(1);
   });
 
+  test("read cursors isolate the timeline, each thread, and each member", async () => {
+    const created = await post("api/channels", rizky, { kind: "channel", name: "Read scopes", memberIds: [budiId] });
+    expect(created.status).toBe(201);
+    const { channel: { id } } = await created.json() as any;
+    const message = async (body: string, parentId?: number) => {
+      const res = await post(`api/channels/${id}/messages`, rizky, { body, parentId });
+      expect(res.status).toBe(201);
+      return (await res.json() as any).message.id as number;
+    };
+    const first = await message("First root");
+    const second = await message("Second root");
+    const reply1 = await message("First thread", first);
+    const reply2 = await message("Second thread", second);
+    const latest = await message("Latest timeline message");
+    const read = (messageId?: number) => post(`api/channels/${id}/read`, budi, { messageId });
+    const counts = async (cookie: string) => {
+      const data = await (await get("api/channels", cookie)).json() as any;
+      return data.channels.find((c: any) => c.id === id);
+    };
+    expect(await counts(rizky)).toMatchObject({ unread: 0, unreadThreads: {} });
+    expect(await counts(budi)).toMatchObject({ unread: 5, unreadThreads: { [first]: 1, [second]: 1 } });
+    expect((await post(`api/channels/${id}/read`, citra, { messageId: reply1 })).status).toBe(403);
+    expect(await (await read(reply2)).json()).toMatchObject({ parentId: second, lastReadMessageId: reply2, unread: 4 });
+    expect(await (await read()).json()).toMatchObject({ parentId: null, lastReadMessageId: latest, unread: 1 });
+    expect(await counts(budi)).toMatchObject({ unread: 1, unreadThreads: { [first]: 1 } });
+    const newerReply = await message("Another first-thread reply", first);
+    expect(await (await read(newerReply)).json()).toMatchObject({ parentId: first, unread: 0 });
+    expect(await (await read(reply1)).json()).toMatchObject({ parentId: first, lastReadMessageId: newerReply, unread: 0 });
+  });
+
   test("CSRF: bad origin rejected on channel POST", async () => {
     const res = await fetch(`${base}api/channels`, {
       method: "POST",
@@ -179,4 +212,34 @@ describe("slice 1a channels/messages", () => {
     });
     expect(res.status).toBe(403);
   });
+});
+
+test("thread cursor migration preserves historical reads once and does not acknowledge newer replies", () => {
+  const db = openDb(":memory:");
+  try {
+    migrateAuth(db); migrateEvents(db);
+    db.exec("INSERT INTO users VALUES ('author','Author','admin',0),('reader','Reader','member',0)");
+    const legacy = createChannels(db);
+    const created = legacy.createChannel({ kind: "channel", name: "Legacy", creatorId: "author", memberIds: ["reader"] });
+    if ("error" in created) throw new Error(created.error);
+    const channelId = created.channel.id;
+    const post = (body: string, parentId?: number) => {
+      const result = legacy.postMessage({ channelId, authorId: "author", body, parentId });
+      if ("error" in result) throw new Error(result.error);
+      return result.message.id;
+    };
+    const parent = post("Root");
+    const readReply = post("Old read reply", parent);
+    const unreadReply = post("Old unread reply", parent);
+    db.exec("DROP TABLE thread_reads");
+    db.query("UPDATE channel_members SET last_read_message_id=? WHERE channel_id=? AND user_id='reader'").run(readReply, channelId);
+    const upgraded = createChannels(db);
+    expect(upgraded.getChannel(channelId, "reader")).toMatchObject({ unread: 1, unreadThreads: { [parent]: 1 } });
+    upgraded.markRead(channelId, "reader", post("New timeline message"));
+    const restarted = createChannels(db);
+    expect(restarted.getChannel(channelId, "reader")).toMatchObject({ unread: 1, unreadThreads: { [parent]: 1 } });
+    expect(restarted.markRead(channelId, "reader", unreadReply)).toMatchObject({ unread: 0 });
+  } finally {
+    db.close();
+  }
 });

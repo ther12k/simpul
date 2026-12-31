@@ -7,7 +7,7 @@ import { AgentControls } from "./agent";
 import { ApprovalQueue, type Approval } from "./approvals";
 
 type User = { id: string; name: string; role: string };
-type Channel = { id: string; kind: string; name: string | null; topic: string | null; unread: number; myRole: string };
+type Channel = { id: string; kind: string; name: string | null; topic: string | null; unread: number; myRole: string; unreadThreads: Record<number, number> };
 type Task = { id: string; channelId: string | null; title: string; assigneeId: string | null; status: string; dueAt: number | null; checklist: { id: string; title: string; done: boolean }[] };
 type Doc = { id: string; channelId: string; name: string; kind: string; mime: string; size: number; sha256: string; url?: string };
 type Message = { id: number; channelId: string; authorId: string; authorName: string; parentId: number | null; body: string; mentions: string[]; createdAt: number };
@@ -30,10 +30,10 @@ const getJson = async (path: string, signal?: AbortSignal) => {
 
 const DEMO = new URLSearchParams(location.search).has("demo");
 const demoChannels: Channel[] = [
-  { id: "c1", kind: "channel", name: "umum", topic: "Pengumuman tim", unread: 2, myRole: "owner" },
-  { id: "c2", kind: "channel", name: "gerbang-ocr", topic: "Seal + best-frame", unread: 0, myRole: "member" },
-  { id: "w1", kind: "workgroup", name: "WG Solution", topic: "Standup harian", unread: 5, myRole: "member" },
-  { id: "d1", kind: "dm", name: "Budi", topic: null, unread: 1, myRole: "member" },
+  { id: "c1", kind: "channel", name: "umum", topic: "Pengumuman tim", unread: 2, myRole: "owner", unreadThreads: {} },
+  { id: "c2", kind: "channel", name: "gerbang-ocr", topic: "Seal + best-frame", unread: 0, myRole: "member", unreadThreads: {} },
+  { id: "w1", kind: "workgroup", name: "WG Solution", topic: "Standup harian", unread: 5, myRole: "member", unreadThreads: {} },
+  { id: "d1", kind: "dm", name: "Budi", topic: null, unread: 1, myRole: "member", unreadThreads: {} },
 ];
 const demoMessages: Message[] = [
   { id: 1, channelId: "c1", authorId: "u2", authorName: "Budi", parentId: null, body: "Pagi semua, gate out 8083 sudah live semalam.", mentions: [], createdAt: Date.now() - 36e5 },
@@ -134,6 +134,7 @@ button:disabled{opacity:.5;cursor:default}.toast{max-width:calc(100vw - 28px)}
 .context-tabs button[aria-pressed=true],.approval-filters button[aria-pressed=true],.approval-row[aria-pressed=true]{color:var(--text);background:var(--panel2);border-color:var(--muted)}
 .thread,.stage{grid-area:2/4;min-width:0}.thread .msgs h3{margin:0;font-size:13px}.thread .msgs p{margin:0}
 .thread .msg .body{font-size:13px}.acts button,.thread .settings-band button{display:inline-flex;align-items:center;gap:6px}
+.acts button{flex-wrap:wrap}
 .thread .settings-band .chan{display:flex}
 .stage .view{min-height:0}.stage iframe{min-height:0}
 .stage-footer{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:10px;border-top:1px solid var(--line)}
@@ -141,15 +142,15 @@ button:disabled{opacity:.5;cursor:default}.toast{max-width:calc(100vw - 28px)}
 .mobile-search{display:none}
 .main h2{margin:0}
 .approval-queue{padding:18px 22px;min-width:0}
-.layout,.bottomnav{--attention:#e8bb75;--on-attention:#241604;--decision-green:#8cc6ae;--decision-red:#e9a4b2}
-[data-theme=light] .layout{--decision-green:#26614b;--decision-red:#a12848}
+.layout,.bottomnav{--attention:#e8bb75;--on-attention:#241604;--decision-red:#e9a4b2}
+[data-theme=light] .layout{--decision-red:#a12848}
 .approval-heading h2{font-size:24px}
 .approval-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:12px 0}
 .approval-summary>div{display:grid;grid-template-columns:1fr auto;align-items:center;gap:1px 7px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;overflow-wrap:anywhere}
 .approval-summary dt{font-size:12px;color:var(--muted)}.approval-summary dd{margin:0;font-weight:700;font-size:22px}
 .approval-summary svg{grid-area:1/2/3/3;padding:7px}
 .approval-status{background:var(--panel2);border-radius:6px;font-size:11px;font-weight:700;padding:3px 6px;white-space:nowrap;justify-self:start}
-.approval-status.pending{color:var(--on-attention);background:var(--attention)}.approval-status.consumed{color:var(--decision-green)}.approval-status.rejected,.approval-status.failed{color:var(--decision-red)}
+.approval-status.pending{color:var(--on-attention);background:var(--attention)}.approval-status.consumed{color:var(--text)}.approval-status.rejected,.approval-status.failed{color:var(--decision-red)}
 .approval-filters{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:12px}.approval-filters button{font-size:12px;color:var(--muted)}
 .approval-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:12px;align-items:start}
 .approval-list,.approval-detail{border:1px solid var(--line);border-radius:8px;background:var(--panel);min-width:0;overflow:hidden;overflow-wrap:anywhere}
@@ -176,12 +177,15 @@ button:disabled{opacity:.5;cursor:default}.toast{max-width:calc(100vw - 28px)}
 `;
 
 type Theme = "dark" | "light" | "system";
-type View = "chat" | "tasks" | "approvals" | "docs" | "agent" | "search" | "members";
+type View = "chat" | "tasks" | "linked-tasks" | "approvals" | "docs" | "agent" | "search" | "members";
 type ContextTab = "thread" | "context" | "bot";
 type Member = Pick<User, "id" | "name" | "role">;
+type Draft = { text: string };
 const mergeMessages = (first: Message[], second: Message[]) =>
   [...new Map([...first, ...second].map((message) => [message.id, message])).values()].sort((a, b) => a.id - b.id);
 const initials = (name: string) => name.trim().split(/\s+/).slice(0, 2).map((part) => Array.from(part)[0] ?? "").join("").toUpperCase();
+const conversationKey = (channelId: string, parentId?: number) => `${channelId}/${parentId ?? ""}`;
+const nearBottom = (list: HTMLDivElement) => list.scrollHeight - list.scrollTop - list.clientHeight < 32;
 
 function App() {
   const initialTheme = new URLSearchParams(location.search).get("theme") ?? localStorage.getItem("simpul-theme");
@@ -244,9 +248,18 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   const [users, setUsers] = useState<User[]>(DEMO ? [{ id: "u2", name: "Budi", role: "member" }, { id: "u3", name: "Citra", role: "member" }] : []);
   const [activeId, setActiveId] = useState<string | null>(DEMO ? "c1" : null);
   const [messages, setMessages] = useState<Message[]>(DEMO ? demoMessages : []);
-  const [draft, setDraft] = useState(""); const [threadRoot, setThreadRoot] = useState<Message | null>(DEMO && innerWidth > 760 ? demoMessages[1]! : null);
+  const [drafts, setDrafts] = useState(() => new Map<string, Draft>());
+  const sending = useRef(new Set<Draft>());
+  const updateDraft = (key: string, text: string) => setDrafts((current) => {
+    const next = new Map(current);
+    if (text) next.set(key, { text }); else next.delete(key);
+    return next;
+  });
+  const [selectedRoot, setThreadRoot] = useState<Message | null>(DEMO && innerWidth > 760 ? demoMessages[1]! : null);
+  const threadRoot = selectedRoot?.channelId === activeId ? selectedRoot : null;
   const [threadReplies, setThreadReplies] = useState<Message[]>(DEMO ? [demoMessages[2]!] : []);
-  const [threadDraft, setThreadDraft] = useState("");
+  const draft = activeId ? drafts.get(conversationKey(activeId))?.text ?? "" : "";
+  const threadDraft = threadRoot ? drafts.get(conversationKey(threadRoot.channelId, threadRoot.id))?.text ?? "" : "";
   const [sidebar, setSidebar] = useState(false);
   const [view, setView] = useState<View>("chat");
   const [contextTab, setContextTab] = useState<ContextTab | null>(DEMO && innerWidth > 760 ? "thread" : null);
@@ -268,7 +281,9 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   const threadRef = useRef<number | null>(threadRoot?.id ?? null); threadRef.current = threadRoot?.id ?? null;
   const active = channels.find((c) => c.id === activeId) ?? null;
   const chatList = useRef<HTMLDivElement>(null);
+  const threadList = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
+  const stickToThreadBottom = useRef(true);
   const olderHeight = useRef<number | null>(null);
   const docRequest = useRef(0);
   const threadRequest = useRef(0);
@@ -285,6 +300,10 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
       olderHeight.current = null;
     } else if (stickToBottom.current) list.scrollTop = list.scrollHeight;
   }, [messages, view]);
+  useLayoutEffect(() => {
+    const list = threadList.current;
+    if (list && stickToThreadBottom.current) list.scrollTop = list.scrollHeight;
+  }, [threadRoot, threadReplies, contextTab]);
 
   const refreshChannels = useCallback(async () => {
     if (DEMO) return;
@@ -299,32 +318,39 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
     setUsers((await get("/api/users")).users);
   }, [get]);
 
-  const markVisibleChat = useCallback(() => {
-    if (DEMO || !activeId || view !== "chat" || document.visibilityState !== "visible" ||
-      !chatList.current || !stickToBottom.current ||
-      ((sidebar || contextTab || stageDoc) && matchMedia("(max-width: 760px)").matches)) return;
-    const last = messages.findLast((m) => m.channelId === activeId);
-    const previous = readThrough.current.get(activeId) ?? 0;
-    if (!last || last.id <= previous) return;
-    readThrough.current.set(activeId, last.id);
-    void sendPost(`/api/channels/${activeId}/read`, { messageId: last.id }).then(refreshChannels).catch((e) => {
-      if (readThrough.current.get(activeId) === last.id) readThrough.current.set(activeId, previous);
-      report(e);
-    });
-  }, [activeId, contextTab, messages, refreshChannels, report, sendPost, sidebar, stageDoc, view]);
-  useEffect(() => {
-    markVisibleChat();
-    const viewport = matchMedia("(max-width: 760px)");
-    document.addEventListener("visibilitychange", markVisibleChat);
-    viewport.addEventListener("change", markVisibleChat);
-    return () => {
-      document.removeEventListener("visibilitychange", markVisibleChat);
-      viewport.removeEventListener("change", markVisibleChat);
+  const markVisibleMessages = useCallback(() => {
+    if (DEMO || !activeId || view !== "chat" || document.visibilityState !== "visible") return;
+    const mobile = matchMedia("(max-width: 760px)").matches;
+    const acknowledge = (last: Message | undefined) => {
+      if (!last) return;
+      const key = conversationKey(last.channelId, last.parentId ?? undefined);
+      const previous = readThrough.current.get(key) ?? 0;
+      if (last.id <= previous) return;
+      readThrough.current.set(key, last.id);
+      void sendPost(`/api/channels/${last.channelId}/read`, { messageId: last.id }).then(refreshChannels).catch((e) => {
+        if (readThrough.current.get(key) === last.id) readThrough.current.set(key, previous);
+        report(e);
+      });
     };
-  }, [markVisibleChat]);
+    if (chatList.current && nearBottom(chatList.current) && !(mobile && (sidebar || contextTab || stageDoc)))
+      acknowledge(messages.findLast((m) => m.channelId === activeId && m.parentId === null));
+    if (threadRoot && contextTab === "thread" && threadList.current && nearBottom(threadList.current) &&
+      !(mobile && (sidebar || stageDoc)))
+      acknowledge(threadReplies.findLast((m) => m.channelId === activeId && m.parentId === threadRoot.id));
+  }, [activeId, contextTab, messages, refreshChannels, report, sendPost, sidebar, stageDoc, threadReplies, threadRoot, view]);
+  useEffect(() => {
+    markVisibleMessages();
+    const viewport = matchMedia("(max-width: 760px)");
+    document.addEventListener("visibilitychange", markVisibleMessages);
+    viewport.addEventListener("change", markVisibleMessages);
+    return () => {
+      document.removeEventListener("visibilitychange", markVisibleMessages);
+      viewport.removeEventListener("change", markVisibleMessages);
+    };
+  }, [markVisibleMessages]);
 
   const openChannel = (id: string) => {
-    setActiveId(id); setSidebar(false); setView("chat");
+    setActiveId(id); setSidebar(false); setView("chat"); setTaskTitle("");
     if (activeId !== id) stickToBottom.current = true;
     closeThread(); closeDoc(); setPresentBanner(null);
   };
@@ -452,8 +478,8 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
     setMemberId(""); setMemberRole("member"); await refreshMembers(activeId);
   };
   const changeView = (next: View) => {
-    setView(next); setSidebar(false); closeThread(); closeDoc(); setError("");
-    if (next === "tasks") void refreshTasks().catch(report);
+    setView(next); setSidebar(false); closeThread(); closeDoc(); setError(""); setTaskTitle("");
+    if (next === "tasks" || next === "linked-tasks") void refreshTasks().catch(report);
     if (next === "approvals") void refreshApprovals().catch(report);
     if (next === "docs" && activeId) void refreshDocs(activeId).catch(report);
     if (next === "members" && activeId) void refreshMembers(activeId).catch(report);
@@ -465,25 +491,37 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   };
 
   const send = async (parentId?: number) => {
-    const body = (parentId ? threadDraft : draft).trim();
-    if (!body || !activeId) return;
-    if (DEMO) {
-      const m: Message = { id: Date.now(), channelId: activeId, authorId: user!.id, authorName: user!.name, parentId: parentId ?? null, body, mentions: [], createdAt: Date.now() };
-      setMessages((ms) => [...ms, m]); if (parentId) setThreadReplies((r) => [...r, m]);
-    } else {
-      const data = await sendPost(`/api/channels/${activeId}/messages`, { body, parentId, idempotencyKey: crypto.randomUUID() });
-      if (activeRef.current !== activeId) return;
-      setMessages((ms) => mergeMessages(ms, [data.message]));
-      if (parentId && threadRef.current === parentId) setThreadReplies((r) => mergeMessages(r, [data.message]));
+    if (!activeId) return;
+    const key = conversationKey(activeId, parentId);
+    const submitted = drafts.get(key);
+    if (!submitted?.text.trim() || sending.current.has(submitted)) return;
+    const body = submitted.text.trim();
+    sending.current.add(submitted);
+    try {
+      const message: Message = DEMO
+        ? { id: Date.now(), channelId: activeId, authorId: user.id, authorName: user.name, parentId: parentId ?? null, body, mentions: [], createdAt: Date.now() }
+        : (await sendPost(`/api/channels/${activeId}/messages`, { body, parentId, idempotencyKey: crypto.randomUUID() })).message;
+      if (activeRef.current === activeId) {
+        setMessages((ms) => mergeMessages(ms, [message]));
+        if (parentId && threadRef.current === parentId) setThreadReplies((r) => mergeMessages(r, [message]));
+      }
+      setDrafts((current) => {
+        // A send only clears the draft revision that was actually submitted.
+        if (current.get(key) !== submitted) return current;
+        const next = new Map(current);
+        next.delete(key);
+        return next;
+      });
+    } finally {
+      sending.current.delete(submitted);
     }
-    if (parentId) setThreadDraft(""); else setDraft("");
   };
 
   const openThread = async (m: Message) => {
     const id = ++threadRequest.current;
     const rootId = m.parentId ?? m.id;
     const root = messages.find((msg) => msg.id === rootId) ?? (rootId === m.id ? m : null);
-    closeDoc(); setThreadDraft("");
+    closeDoc(); stickToThreadBottom.current = true;
     setContextTab("thread");
     setThreadRoot(root); setThreadReplies(messages.filter((msg) => msg.parentId === rootId));
     if (DEMO) return;
@@ -524,7 +562,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   };
   const createChannel = async () => {
     if (!newName.trim()) return;
-    if (DEMO) { const c = { id: `c${Date.now()}`, kind: newKind, name: newName, topic: null, unread: 0, myRole: "owner" }; setChannels((cs) => [...cs, c]); setNewName(""); return; }
+    if (DEMO) { const c = { id: `c${Date.now()}`, kind: newKind, name: newName, topic: null, unread: 0, myRole: "owner", unreadThreads: {} }; setChannels((cs) => [...cs, c]); setNewName(""); return; }
     const data = await sendPost("/api/channels", { kind: newKind, name: newName });
     setNewName(""); await refreshChannels(); openChannel(data.channel.id);
   };
@@ -534,10 +572,12 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
     finally { await Promise.all([refreshApprovals(), refreshChannels()]); }
   };
   const createTask = async () => {
-    if (!taskTitle.trim() || !activeId) return;
-    if (DEMO) { setTasks((ts) => [...ts, { id: `t${Date.now()}`, channelId: activeId, title: taskTitle, assigneeId: user!.id, status: "open", dueAt: null, checklist: [] }]); setTaskTitle(""); return; }
-    await sendPost("/api/tasks", { channelId: activeId, title: taskTitle, assigneeId: user.id });
-    setTaskTitle(""); await refreshTasks();
+    if (!taskTitle.trim() || (view !== "tasks" && (view !== "linked-tasks" || !activeId))) return;
+    const channelId = view === "linked-tasks" ? activeId : null;
+    if (DEMO) { setTasks((ts) => [...ts, { id: `t${Date.now()}`, channelId, title: taskTitle, assigneeId: user.id, status: "open", dueAt: null, checklist: [] }]); }
+    else await sendPost("/api/tasks", { channelId, title: taskTitle, assigneeId: user.id });
+    setTaskTitle((current) => current === taskTitle ? "" : current);
+    await refreshTasks();
   };
   const patchTask = async (task: Task, patch: any) => {
     if (DEMO) { setTasks((ts) => ts.map((x) => x.id === task.id ? { ...x, ...patch } : x)); return; }
@@ -553,7 +593,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   };
 
   const closeDoc = () => { docRequest.current++; setStageDoc(null); setStageText(""); };
-  const closeThread = () => { threadRequest.current++; setThreadRoot(null); setThreadReplies([]); setThreadDraft(""); setContextTab(null); };
+  const closeThread = () => { threadRequest.current++; setThreadRoot(null); setThreadReplies([]); setContextTab(null); };
 
   const group = (kind: string, label: string) => (
     <div key={kind}><div className="group">{label}</div>
@@ -570,22 +610,26 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   const messageIds = new Set(messages.map((m) => m.id));
   const replyCounts = new Map<number, number>();
   for (const m of messages) if (m.parentId) replyCounts.set(m.parentId, (replyCounts.get(m.parentId) ?? 0) + 1);
-  const msgView = (m: Message, inThread = false) => (
-    <article key={m.id} className="msg">
-      <span aria-hidden="true" className="avatar">{initials(m.authorName)}</span>
-      <div className="message-copy">
-        <span className="who">{m.authorName}</span>
-        <span className="when">{new Date(m.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
-        <div className="body">{m.body}</div>
-        {!inThread && <div className="acts"><button onClick={() => act(() => openThread(m))}>
-          <MessageCircle size={13} aria-hidden="true" />{replyCounts.has(m.id) ? `${replyCounts.get(m.id)} ${replyCounts.get(m.id) === 1 ? "reply" : "replies"}` : "Thread"}
-        </button></div>}
-      </div>
-    </article>
-  );
+  const msgView = (m: Message, inThread = false) => {
+    const unread = active?.unreadThreads[m.parentId ?? m.id] ?? 0;
+    return (
+      <article key={m.id} className="msg">
+        <span aria-hidden="true" className="avatar">{initials(m.authorName)}</span>
+        <div className="message-copy">
+          <span className="who">{m.authorName}</span>
+          <span className="when">{new Date(m.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+          <div className="body">{m.body}</div>
+          {!inThread && <div className="acts"><button onClick={() => act(() => openThread(m))}>
+            <MessageCircle size={13} aria-hidden="true" />{replyCounts.has(m.id) ? `${replyCounts.get(m.id)} ${replyCounts.get(m.id) === 1 ? "reply" : "replies"}` : "Thread"}
+            {unread > 0 && <span className="badge">{unread} unread</span>}
+          </button></div>}
+        </div>
+      </article>
+    );
+  };
 
   const pending = approvals.filter((a) => a.status === "pending").length;
-  const channelTasks = tasks.filter((tk) => tk.channelId === activeId);
+  const channelTasks = activeId ? tasks.filter((tk) => tk.channelId === activeId) : [];
   const myTasks = tasks.filter((tk) => tk.assigneeId === user.id && ["open", "doing"].includes(tk.status)).length;
   const nameOf = (id: string) => users.find((u) => u.id === id)?.name ?? (id === user.id ? user.name : id === `bot:${user.id}` ? `${user.name}Bot` : "Unknown requester");
   const views = [["chat", "Chat", MessageCircle], ["tasks", "Tasks", ListChecks], ["approvals", "Approvals", ClipboardList],
@@ -598,7 +642,8 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
     </button>
   );
   const channelName = active?.name ?? "Direct message";
-  const pageName = views.find(([id]) => id === view)?.[1] ?? (view === "search" ? "Search" : "Members");
+  const pageName = views.find(([id]) => id === view)?.[1] ??
+    (view === "linked-tasks" ? "Linked tasks" : view === "search" ? "Search" : "Members");
   const openContext = (next: ContextTab) => { closeDoc(); setContextTab(next); };
   return (<>
     {toast && <div className="toast">{toast}</div>}
@@ -648,37 +693,38 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
         <button className="icon" title="Search messages" aria-label="Search messages" onClick={() => changeView("search")}><Search size={17} /></button>
       </header>
       <main className="main">
-        {view === "chat" && <><div className="head conversation-head"><div>
+        {(view === "chat" || view === "linked-tasks") && <><div className="head conversation-head"><div>
           <h2>{active ? `${active.kind === "channel" ? "# " : ""}${channelName}` : "Pick a channel"}</h2>
           {active?.topic && <div className="topic">{active.topic}</div>}
         </div><div className="actions">
           <button className="icon mobile-search" title="Search messages" aria-label="Search messages" onClick={() => changeView("search")}><Search size={17} /></button>
           <button className="icon" title="Channel members" aria-label="Channel members" disabled={!activeId} onClick={() => changeView("members")}><Users size={17} /></button>
-          <button className="icon" title="Conversation panel" aria-label="Conversation panel" aria-pressed={!!contextTab}
-            disabled={!activeId} onClick={() => contextTab ? closeThread() : openContext(threadRoot ? "thread" : "context")}><PanelRight size={17} /></button>
+          {view === "chat" && <button className="icon" title="Conversation panel" aria-label="Conversation panel" aria-pressed={!!contextTab}
+            disabled={!activeId} onClick={() => contextTab ? closeThread() : openContext(threadRoot ? "thread" : "context")}><PanelRight size={17} /></button>}
         </div></div>
         {active && <nav className="conversation-tabs" aria-label="Conversation views">
-          <button aria-current="page" onClick={() => changeView("chat")}>Messages</button>
+          <button aria-current={view === "chat" ? "page" : undefined} onClick={() => changeView("chat")}>Messages</button>
           <button onClick={() => changeView("docs")}>Files <span className="badge">{docs.length}</span></button>
-          <button onClick={() => changeView("tasks")}>Linked tasks <span className="badge">{channelTasks.length}</span></button>
+          <button aria-current={view === "linked-tasks" ? "page" : undefined} onClick={() => changeView("linked-tasks")}>Linked tasks <span className="badge">{channelTasks.length}</span></button>
         </nav>}</>}
         {error && <p className="notice" role="alert">{error}</p>}
         {view === "approvals" && <ApprovalQueue approvals={approvals} nameOf={nameOf} decide={decideApproval} />}
         {view === "agent" && <div className="panel"><div className="settings-band"><h2>My Bot</h2></div>
           {!DEMO && <AgentControls admin={user.role === "admin"} channels={channels} get={get} post={sendPost} />}
         </div>}
-        {view === "tasks" && <div className="panel settings-band">
-          <h3>Tasks{active ? ` · ${active.name ?? ""}` : ""}</h3>
-          {tasks.filter((tk) => !activeId || tk.channelId === activeId || tk.channelId === null).map((tk) => (
+        {(view === "tasks" || view === "linked-tasks") && <div className="panel settings-band">
+          <h3>{view === "tasks" ? "Workspace tasks" : "Linked tasks"}</h3>
+          {(view === "tasks" ? tasks : channelTasks).map((tk) => (
             <div key={tk.id} className="task">
               <input type="checkbox" checked={tk.status === "done"} aria-label={`Complete ${tk.title}`}
                 onChange={(e) => act(() => patchTask(tk, { status: e.target.checked ? "done" : "open" }))} />
               <span style={{ flex: 1, textDecoration: tk.status === "done" ? "line-through" : "none" }}>
                 {tk.title}{tk.checklist.length ? ` (${tk.checklist.filter((c) => c.done).length}/${tk.checklist.length})` : ""}
                 {tk.dueAt ? ` · due ${new Date(tk.dueAt).toLocaleDateString()}` : ""}</span>
+              {view === "tasks" && <span className="meta">{tk.channelId ? channels.find((c) => c.id === tk.channelId)?.name ?? "Conversation" : "Unlinked"}</span>}
               <span className="meta">{tk.status}</span>
             </div>))}
-          {activeId && <form className="fields" onSubmit={(e) => { e.preventDefault(); act(createTask); }}>
+          {(view === "tasks" || activeId) && <form className="fields" onSubmit={(e) => { e.preventDefault(); act(createTask); }}>
             <label>New task<input value={taskTitle} onChange={(e) => setTaskTitle(e.target.value)} required /></label>
             <div><button className="primary">Add task</button></div>
           </form>}
@@ -731,16 +777,15 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
         </div>}
         {view === "chat" && <>
         <div className="msgs" aria-label="Messages" ref={chatList} onScroll={(e) => {
-          const list = e.currentTarget;
-          stickToBottom.current = list.scrollHeight - list.scrollTop - list.clientHeight < 32;
-          markVisibleChat();
+          stickToBottom.current = nearBottom(e.currentTarget);
+          markVisibleMessages();
         }}>
           {nextBefore && <button className="archive" onClick={() => act(loadOlder)}>Load older messages</button>}
           {messages.filter((m) => m.channelId === activeId && (!m.parentId || !messageIds.has(m.parentId))).map((m) => msgView(m))}
         </div>
         <div className="composer">
           <textarea aria-label="Message" placeholder={active ? `Message ${active.name ?? "DM"}` : "Select a channel"} value={draft} disabled={!active}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => { if (activeId) updateDraft(conversationKey(activeId), e.target.value); }}
             onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); act(send); } }} />
           <button className="icon primary" title="Send" aria-label="Send" disabled={!active || !draft.trim()} onClick={() => act(send)}><Send size={17} /></button>
         </div>
@@ -753,12 +798,16 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
           {([["thread", "Thread"], ["context", "Context"], ["bot", "Personal Bot"]] as const).map(([id, label]) =>
             <button key={id} aria-pressed={contextTab === id} onClick={() => openContext(id)}>{label}</button>)}
         </nav>
-        {contextTab === "thread" && <><div className="msgs" aria-label="Thread messages">
+        {contextTab === "thread" && <><div className="msgs" aria-label="Thread messages" ref={threadList} onScroll={(e) => {
+          stickToThreadBottom.current = nearBottom(e.currentTarget);
+          markVisibleMessages();
+        }}>
           <h3>Thread</h3>
           {threadRoot ? <>{msgView(threadRoot, true)}{threadReplies.map((m) => msgView(m, true))}</> : <p className="topic">No thread selected.</p>}
         </div>
         {threadRoot && <div className="composer">
-          <textarea placeholder="Reply in thread…" value={threadDraft} onChange={(e) => setThreadDraft(e.target.value)}
+          <textarea aria-label="Reply in thread" placeholder="Reply in thread…" value={threadDraft}
+            onChange={(e) => updateDraft(conversationKey(threadRoot.channelId, threadRoot.id), e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); act(() => send(threadRoot.id)); } }} />
           <button className="icon primary" title="Reply" aria-label="Reply" disabled={!threadDraft.trim()} onClick={() => act(() => send(threadRoot.id))}><Send size={17} /></button>
         </div>}</>}
@@ -773,7 +822,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
           </section>
           <section className="settings-band"><h3>Linked tasks</h3>
             {channelTasks.slice(0, 5).map((task) => <div className="task" key={task.id}>{task.title}<span className="topic">{task.status}</span></div>)}
-            <button onClick={() => changeView("tasks")}>View tasks</button>
+            <button onClick={() => changeView("linked-tasks")}>View linked tasks</button>
           </section>
         </div>}
         {contextTab === "bot" && <section className="settings-band">
