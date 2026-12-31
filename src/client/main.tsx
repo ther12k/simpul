@@ -2,12 +2,16 @@ import { createRoot } from "react-dom/client";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { subscribeSse, passkeyRegistrationOptions, passkeyRegistrationResponse, passkeyAuthenticationOptions, passkeyAuthenticationResponse } from "lugas/client";
 import { createSimpulTree } from "./api";
-import { Bot as BotIcon, ClipboardList, FileText, Hash, LayoutGrid, ListChecks, LogOut, MessageCircle, PanelRight, Search, Send, Share2, UserRound, Users, X } from "lucide-react";
+import { Bot as BotIcon, ClipboardList, FileText, ListChecks, LogOut, MessageCircle, PanelRight, Search, Send, Share2, Users, X } from "lucide-react";
 import { AgentControls } from "./agent";
 import { ApprovalQueue, type Approval } from "./approvals";
+import { ConversationSidebar } from "./sidebar";
+import { SpacesPanel, type SpaceRef, type SpaceSummary } from "./spaces";
+import type { SidebarState } from "../sidebar";
+import type { ChannelKind } from "../channels";
 
 type User = { id: string; name: string; role: string };
-type Channel = { id: string; kind: string; name: string | null; topic: string | null; unread: number; myRole: string; unreadThreads: Record<number, number> };
+type Channel = { id: string; kind: ChannelKind; name: string | null; topic: string | null; unread: number; myRole: string; unreadThreads: Record<number, number> };
 type Task = { id: string; channelId: string | null; title: string; assigneeId: string | null; status: string; dueAt: number | null; checklist: { id: string; title: string; done: boolean }[] };
 type TaskPage = { tasks: Task[]; nextCursor: string | null; total: number; myOpen: number };
 type Doc = { id: string; channelId: string; name: string; kind: string; mime: string; size: number; sha256: string; url?: string };
@@ -30,6 +34,14 @@ const getJson = async (path: string, signal?: AbortSignal) => {
 };
 
 const DEMO = new URLSearchParams(location.search).has("demo");
+const initialSidebar: SidebarState = { sections: [{ kind: "channel", collapsed: false },
+  { kind: "workgroup", collapsed: false }, { kind: "dm", collapsed: false }], groups: [], placements: [] };
+const sharedSpacePattern = /^\/\?channel=([\w:-]+)&space=([\w-]+)&version=(\d+)$/;
+const parseSpaceLink = (line: string): SpaceRef | null => {
+  const match = sharedSpacePattern.exec(line);
+  const version = Number(match?.[3]);
+  return match && Number.isSafeInteger(version) && version > 0 ? { channelId: match[1]!, id: match[2]!, version } : null;
+};
 const demoChannels: Channel[] = [
   { id: "c1", kind: "channel", name: "umum", topic: "Pengumuman tim", unread: 2, myRole: "owner", unreadThreads: {} },
   { id: "c2", kind: "channel", name: "gerbang-ocr", topic: "Seal + best-frame", unread: 0, myRole: "member", unreadThreads: {} },
@@ -120,6 +132,25 @@ button:disabled{opacity:.5;cursor:default}.toast{max-width:calc(100vw - 28px)}
 .eyebrow{color:var(--muted);font-weight:700;font-size:11px;text-transform:uppercase}
 .brand .eyebrow{border:1px solid var(--line);border-radius:6px;padding:2px 6px}
 .chan{gap:6px;padding:7px 8px}.channel-label{display:flex;align-items:center;gap:7px;min-width:0}.channel-label svg,.icon{flex:none}
+.channel-label,.sidebar-tools,.space-viewer,.space-editor{overflow-wrap:anywhere}
+.sidebar-section{margin-top:10px}.sidebar-row{display:grid;grid-template-columns:minmax(0,1fr) 28px;align-items:center;gap:2px}
+.sidebar-heading{color:var(--muted);font-size:12px;font-weight:700}.sidebar-category{margin-left:7px;border-left:1px solid var(--line)}
+.sidebar-category-name{font-size:12px;color:var(--muted)}.sidebar-category .sidebar-row:not(:first-child){padding-left:3px}
+.sidebar-row .icon,.sidebar-actions .icon{width:28px;height:28px;padding:0}
+.sidebar-options{border-color:transparent;background:transparent;color:var(--muted)}
+.sidebar-options:hover,.sidebar-options[aria-expanded=true]{background:var(--panel2);color:var(--text)}
+.sidebar-tools{padding:6px 7px 8px;border-top:1px solid var(--line);display:grid;gap:6px;font-size:12px}
+.sidebar-tools label,.sidebar-form{display:grid;gap:4px}.sidebar-tools :is(input,select){width:100%;min-width:0;padding:6px}
+.sidebar-actions{display:flex;flex-wrap:wrap;gap:4px}.sidebar-actions button{display:inline-flex;align-items:center;gap:4px;padding:4px 7px}
+.sidebar-error{font-size:12px;overflow-wrap:anywhere}
+.conversation-tabs{flex-wrap:wrap}.conversation-head>div:first-child{min-width:0;overflow-wrap:anywhere}
+.spaces-panel{min-width:0}.space-heading,.space-viewer header{justify-content:space-between}
+.space-viewer{display:grid;gap:10px;margin-bottom:16px}.space-viewer h4{font-size:16px;margin:0}
+.space-viewer iframe{width:100%;height:clamp(220px,48dvh,520px);border:1px solid var(--line);border-radius:8px}
+.space-editor{max-width:650px}.space-fields{display:grid;gap:8px;min-width:0;border:1px solid var(--line)}
+.space-editor textarea{display:block;resize:vertical;width:100%}.space-viewer .actions button,.space-heading button,.space-editor button{display:inline-flex;align-items:center;gap:5px;justify-content:center}
+.space-banner{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding:8px 14px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.space-message-link{color:var(--text);text-underline-offset:3px}
 .chan .badge,.conversation-tabs .badge{background:var(--panel2);color:var(--text)}.chan.active .badge{background:var(--accent);color:var(--on-accent)}
 .list details summary{cursor:pointer;display:list-item;margin-left:5px;color:var(--muted);font-size:13px}
 .profile{display:grid;gap:8px;padding:10px 12px;border-top:1px solid var(--line);font-size:13px}
@@ -178,7 +209,7 @@ button:disabled{opacity:.5;cursor:default}.toast{max-width:calc(100vw - 28px)}
 `;
 
 type Theme = "dark" | "light" | "system";
-type View = "chat" | "tasks" | "linked-tasks" | "approvals" | "docs" | "agent" | "search" | "members";
+type View = "chat" | "tasks" | "linked-tasks" | "approvals" | "docs" | "spaces" | "agent" | "search" | "members";
 type ContextTab = "thread" | "context" | "bot";
 type Member = Pick<User, "id" | "name" | "role">;
 type Draft = { text: string };
@@ -297,6 +328,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   const report = useCallback((e: Error) => { if (!lifetime.signal.aborted) setError(e.message); }, [lifetime]);
   const act = (fn: () => Promise<unknown>) => { setError(""); void fn().catch(report); };
   const [channels, setChannels] = useState<Channel[]>(DEMO ? demoChannels : []);
+  const [sidebarState, setSidebarState] = useState<SidebarState>(initialSidebar);
   const [users, setUsers] = useState<User[]>(DEMO ? [{ id: "u2", name: "Budi", role: "member" }, { id: "u3", name: "Citra", role: "member" }] : []);
   const [activeId, setActiveId] = useState<string | null>(DEMO ? "c1" : null);
   const [messages, setMessages] = useState<Message[]>(DEMO ? demoMessages : []);
@@ -321,7 +353,6 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   const [members, setMembers] = useState<Member[]>([]);
   const [memberId, setMemberId] = useState("");
   const [memberRole, setMemberRole] = useState<"member" | "admin">("member");
-  const [newName, setNewName] = useState(""); const [newKind, setNewKind] = useState("channel");
   const [approvals, setApprovals] = useState<Approval[]>(DEMO ? [{ id: "a1", action: "channel.delete", args: { channelId: "c2" }, requestedBy: "bot:u1", createdAt: Date.now(), expiresAt: Date.now() + 9e5, status: "pending" }] : []);
   const [demoTasks, setDemoTasks] = useState<Task[]>(DEMO ? [{ id: "t1", channelId: "c1", title: "Cek seal terakhir", assigneeId: "u2", status: "open", dueAt: null, checklist: [{ id: "i1", title: "Foto rear", done: true }, { id: "i2", title: "Lapor", done: false }] }] : []);
   const workspaceTasks = useTaskPages(get);
@@ -333,6 +364,10 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   const [stageDoc, setStageDoc] = useState<Doc | null>(null);
   const [stageText, setStageText] = useState("");
   const [presentBanner, setPresentBanner] = useState<Doc | null>(null);
+  const [spaceTarget, setSpaceTarget] = useState<SpaceRef | null>(null);
+  const [spaceBanner, setSpaceBanner] = useState<SpaceSummary | null>(null);
+  const [spaceRevision, setSpaceRevision] = useState(0);
+  const deepLink = useRef(parseSpaceLink(`${location.pathname}${location.search}`));
   const activeRef = useRef<string | null>(activeId); activeRef.current = activeId;
   const threadRef = useRef<number | null>(threadRoot?.id ?? null); threadRef.current = threadRoot?.id ?? null;
   const active = channels.find((c) => c.id === activeId) ?? null;
@@ -344,6 +379,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   const docRequest = useRef(0);
   const threadRequest = useRef(0);
   const channelRequest = useRef(0);
+  const sidebarRequest = useRef(0);
   const approvalRequest = useRef(0);
   const readThrough = useRef(new Map<string, number>());
 
@@ -366,8 +402,45 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
     const c = await get("/api/channels");
     if (channelRequest.current !== id) return;
     setChannels(c.channels);
-    setActiveId((cur) => c.channels.some((channel: Channel) => channel.id === cur) ? cur : c.channels[0]?.id ?? null);
+    const requested = deepLink.current;
+    deepLink.current = null;
+    if (requested && c.channels.some((channel: Channel) => channel.id === requested.channelId)) {
+      setActiveId(requested.channelId); setSpaceTarget(requested); setView("spaces");
+    } else {
+      if (requested) setError("Space unavailable");
+      setActiveId((cur) => c.channels.some((channel: Channel) => channel.id === cur) ? cur : c.channels[0]?.id ?? null);
+    }
   }, [get]);
+  const refreshSidebar = useCallback(async () => {
+    if (DEMO) return;
+    const id = ++sidebarRequest.current;
+    const state = await get("/api/sidebar");
+    if (id === sidebarRequest.current) setSidebarState(state);
+  }, [get]);
+  const changeSidebar = async (path: string, body: unknown) => {
+    if (DEMO) {
+      if (path === "/api/sidebar/section") {
+        const { kind, collapsed, direction } = body as { kind: ChannelKind; collapsed?: boolean; direction?: "up" | "down" };
+        setSidebarState((prev) => {
+          const sections = prev.sections.map((s) => s.kind === kind && collapsed !== undefined ? { kind, collapsed } : s);
+          const from = sections.findIndex((s) => s.kind === kind);
+          const to = from + (direction === "up" ? -1 : 1);
+          if (direction && sections[to]) [sections[from], sections[to]] = [sections[to]!, sections[from]!];
+          return { ...prev, sections };
+        });
+      }
+      return;
+    }
+    await sendPost(path, body); await refreshSidebar();
+  };
+  const removeCategory = async (id: string) => {
+    if (DEMO) return;
+    const response = await fetch(`/api/sidebar/groups/${encodeURIComponent(id)}`, {
+      method: "DELETE", credentials: "include", signal: lifetime.signal,
+    });
+    if (!response.ok) throw new Error((await response.json()).title ?? `Delete failed (${response.status})`);
+    await refreshSidebar();
+  };
   const refreshUsers = useCallback(async () => {
     await get("/api/bot"); // Ensure the personal bot appears in the member picker.
     setUsers((await get("/api/users")).users);
@@ -407,7 +480,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   const openChannel = (id: string) => {
     setActiveId(id); setSidebar(false); setView("chat"); setTaskTitle("");
     if (activeId !== id) stickToBottom.current = true;
-    closeThread(); closeDoc(); setPresentBanner(null);
+    closeThread(); closeDoc(); setPresentBanner(null); setSpaceBanner(null); setSpaceTarget(null);
   };
   const refreshApprovals = useCallback(async () => {
     if (DEMO) return;
@@ -485,6 +558,32 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
           if (data.channelId && data.channelId === activeRef.current) refreshSoon(refreshLinkedTasks, true);
         } else if (ev.event === "approval.changed") {
           refreshSoon(refreshApprovals, true);
+        } else if (ev.event === "sidebar.changed") {
+          refreshSoon(refreshSidebar);
+        } else if (ev.event === "channel.changed") {
+          refreshSoon(refreshChannels);
+          refreshSoon(refreshSidebar);
+          if (data.channelId && data.channelId === activeRef.current) void refreshMembers(data.channelId).catch(report);
+        } else if (ev.event === "messages.changed") {
+          const m = data.payload.message as Message | undefined;
+          if (m?.channelId === activeRef.current) {
+            setMessages((ms) => ms.map((row) => row.id === m.id ? m : row));
+            setThreadReplies((ms) => ms.map((row) => row.id === m.id ? m : row));
+            setThreadRoot((row) => row?.id === m.id ? m : row);
+          }
+          refreshSoon(refreshChannels);
+        } else if (ev.event === "doc.uploaded") {
+          if (data.channelId === activeRef.current) void refreshDocs(data.channelId).catch(report);
+        } else if (ev.event === "space.changed") {
+          if (data.channelId === activeRef.current) setSpaceRevision((v) => v + 1);
+        } else if (ev.event === "space.presented") {
+          const space = data.payload.space as SpaceSummary;
+          if (data.payload.scope === "self" && data.targetUserId === user.id) {
+            setActiveId(space.channelId); setSpaceTarget(space); setView("spaces"); setSidebar(false);
+            docRequest.current++; setStageDoc(null); setStageText(""); setContextTab(null);
+          } else if (data.payload.scope === "channel" && data.actorId !== user.id && space.channelId === activeRef.current) {
+            setSpaceBanner(space);
+          }
         } else if (ev.event === "doc.presented") {
           const doc = data.payload.doc as Doc;
           if (data.payload.scope === "self" && data.targetUserId === user.id) {
@@ -502,13 +601,13 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
         }
       },
       });
-      return Promise.all([refreshChannels(), refreshUsers(), refreshTasks(), refreshApprovals()]);
+      return Promise.all([refreshChannels(), refreshSidebar(), refreshUsers(), refreshTasks(), refreshApprovals()]);
     }).catch(report);
     return () => {
       stopped = true; sub?.close(); clearTimeout(toastTimer);
       for (const timer of refreshes.values()) clearTimeout(timer);
     };
-  }, [user.id, refreshChannels, refreshUsers, refreshTasks, refreshLinkedTasks, refreshApprovals, refreshMembers, get, report]);
+  }, [user.id, refreshChannels, refreshSidebar, refreshUsers, refreshTasks, refreshLinkedTasks, refreshApprovals, refreshMembers, refreshDocs, get, report]);
 
   const loadOlder = async () => {
     if (!activeId || !nextBefore) return;
@@ -612,11 +711,10 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
     if (DEMO) { if (scope === "self") await openDoc(doc); else setPresentBanner(doc); return; }
     await sendPost(`/api/docs/${doc.id}/present`, { scope });
   };
-  const createChannel = async () => {
-    if (!newName.trim()) return;
-    if (DEMO) { const c = { id: `c${Date.now()}`, kind: newKind, name: newName, topic: null, unread: 0, myRole: "owner", unreadThreads: {} }; setChannels((cs) => [...cs, c]); setNewName(""); return; }
-    const data = await sendPost("/api/channels", { kind: newKind, name: newName });
-    setNewName(""); await refreshChannels(); openChannel(data.channel.id);
+  const createChannel = async (kind: "channel" | "workgroup", name: string) => {
+    if (DEMO) { const c = { id: `c${Date.now()}`, kind, name, topic: null, unread: 0, myRole: "owner", unreadThreads: {} }; setChannels((cs) => [...cs, c]); openChannel(c.id); return; }
+    const data = await sendPost("/api/channels", { kind, name });
+    await refreshChannels(); openChannel(data.channel.id);
   };
   const decideApproval = async (id: string, ok: boolean) => {
     if (DEMO) { setApprovals((as) => as.map((a) => a.id === id ? { ...a, status: ok ? "consumed" : "rejected" } : a)); return; }
@@ -650,18 +748,10 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   const closeDoc = () => { docRequest.current++; setStageDoc(null); setStageText(""); };
   const closeThread = () => { threadRequest.current++; setThreadRoot(null); setThreadReplies([]); setContextTab(null); };
 
-  const group = (kind: string, label: string) => (
-    <div key={kind}><div className="group">{label}</div>
-      {channels.filter((c) => c.kind === kind).map((c) => {
-        const Icon = kind === "dm" ? UserRound : kind === "workgroup" ? LayoutGrid : Hash;
-        return <button key={c.id} className={`chan ${c.id === activeId && view === "chat" ? "active" : ""}`}
-          aria-current={c.id === activeId && view === "chat" ? "true" : undefined} onClick={() => openChannel(c.id)}>
-          <span className="channel-label"><Icon size={15} aria-hidden="true" />{c.name ?? "Direct message"}</span>
-          {c.unread > 0 && <span className="badge">{c.unread}</span>}
-        </button>;
-      })}
-    </div>
-  );
+  const openSpace = (target: SpaceRef) => {
+    if (!channels.some((c) => c.id === target.channelId)) { setError("Space unavailable"); return; }
+    openChannel(target.channelId); setSpaceTarget(target); setView("spaces");
+  };
   const messageIds = new Set(messages.map((m) => m.id));
   const replyCounts = new Map<number, number>();
   for (const m of messages) if (m.parentId) replyCounts.set(m.parentId, (replyCounts.get(m.parentId) ?? 0) + 1);
@@ -673,7 +763,14 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
         <div className="message-copy">
           <span className="who">{m.authorName}</span>
           <span className="when">{new Date(m.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
-          <div className="body">{m.body}</div>
+          <div className="body">{m.body.split("\n").map((line, index) => {
+            const target = parseSpaceLink(line);
+            return <span key={index}>{index > 0 && "\n"}{target ?
+              <a className="space-message-link" href={line} onClick={(e) => {
+                if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+                e.preventDefault(); openSpace(target);
+              }}>Open Space · v{target.version}</a> : line}</span>;
+          })}</div>
           {!inThread && <div className="acts"><button onClick={() => act(() => openThread(m))}>
             <MessageCircle size={13} aria-hidden="true" />{replyCounts.has(m.id) ? `${replyCounts.get(m.id)} ${replyCounts.get(m.id) === 1 ? "reply" : "replies"}` : "Thread"}
             {unread > 0 && <span className="badge">{unread} unread</span>}
@@ -703,7 +800,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   );
   const channelName = active?.name ?? "Direct message";
   const pageName = views.find(([id]) => id === view)?.[1] ??
-    (view === "linked-tasks" ? "Linked tasks" : view === "search" ? "Search" : "Members");
+    (view === "linked-tasks" ? "Linked tasks" : view === "spaces" ? "Spaces" : view === "search" ? "Search" : "Members");
   const openContext = (next: ContextTab) => { closeDoc(); setContextTab(next); };
   return (<>
     {toast && <div className="toast">{toast}</div>}
@@ -724,20 +821,9 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
             <span className="channel-label"><ListChecks size={15} />Tasks</span>{myTasks > 0 && <span className="badge">{myTasks}</span>}
           </button>
           <button className={`chan ${view === "docs" ? "active" : ""}`} onClick={() => changeView("docs")}><span className="channel-label"><FileText size={15} />Document library</span></button>
-          {group("channel", "Channels")}{group("workgroup", "Workgroups")}{group("dm", "Direct messages")}
-          <details><summary className="chan">New direct message</summary>
-            {users.filter((u) => u.id !== user.id && !u.id.startsWith("ext:")).map((u) => (
-              <button key={u.id} className="chan" onClick={() => act(() => openDm(u))}><span className="channel-label"><UserRound size={15} />{u.name}</span></button>))}
-          </details>
-          <details><summary className="chan">New conversation</summary>
-            <form className="fields" onSubmit={(e) => { e.preventDefault(); act(createChannel); }}>
-              <input aria-label="Conversation name" placeholder="Name" value={newName} onChange={(e) => setNewName(e.target.value)} required />
-              <select aria-label="Conversation kind" value={newKind} onChange={(e) => setNewKind(e.target.value)}>
-                <option value="channel">Channel</option><option value="workgroup">Workgroup</option>
-              </select>
-              <button className="primary">Create</button>
-            </form>
-          </details>
+          <ConversationSidebar state={sidebarState} channels={channels} activeId={view === "chat" ? activeId : null}
+            people={users.filter((u) => u.id !== user.id && !u.id.startsWith("ext:"))}
+            open={openChannel} openDm={openDm} post={changeSidebar} create={createChannel} remove={removeCategory} />
         </div>
         <div className="profile">
           {themeSwitcher}
@@ -753,7 +839,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
         <button className="icon" title="Search messages" aria-label="Search messages" onClick={() => changeView("search")}><Search size={17} /></button>
       </header>
       <main className="main">
-        {(view === "chat" || view === "linked-tasks") && <><div className="head conversation-head"><div>
+        {(view === "chat" || view === "linked-tasks" || view === "spaces") && <><div className="head conversation-head"><div>
           <h2>{active ? `${active.kind === "channel" ? "# " : ""}${channelName}` : "Pick a channel"}</h2>
           {active?.topic && <div className="topic">{active.topic}</div>}
         </div><div className="actions">
@@ -766,8 +852,16 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
           <button aria-current={view === "chat" ? "page" : undefined} onClick={() => changeView("chat")}>Messages</button>
           <button onClick={() => changeView("docs")}>Files <span className="badge">{docs.length}</span></button>
           <button aria-current={view === "linked-tasks" ? "page" : undefined} onClick={() => changeView("linked-tasks")}>Linked tasks <span className="badge">{linkedCount}</span></button>
+          {!DEMO && <button aria-current={view === "spaces" ? "page" : undefined} onClick={() => { setSpaceTarget(null); changeView("spaces"); }}>Spaces</button>}
         </nav>}</>}
         {error && <p className="notice" role="alert">{error}</p>}
+        {spaceBanner && spaceBanner.channelId === activeId && <div className="space-banner" role="status">
+          <span><b>{spaceBanner.title}</b> presented to this conversation</span>
+          <div className="actions"><button className="primary" onClick={() => openSpace(spaceBanner)}>View Space</button>
+            <button onClick={() => setSpaceBanner(null)}>Dismiss</button></div>
+        </div>}
+        {view === "spaces" && activeId && <SpacesPanel key={activeId} channelId={activeId} target={spaceTarget} revision={spaceRevision}
+          select={setSpaceTarget} get={get} post={sendPost} />}
         {view === "approvals" && <ApprovalQueue approvals={approvals} nameOf={nameOf} decide={decideApproval} />}
         {view === "agent" && <div className="panel"><div className="settings-band"><h2>My Bot</h2></div>
           {!DEMO && <AgentControls admin={user.role === "admin"} channels={channels} get={get} post={sendPost} />}

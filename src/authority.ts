@@ -12,7 +12,8 @@ import type { EventHub } from "./events";
 export type PrincipalType = "human" | "bot_internal" | "bot_external";
 export type Tier = 1 | 2 | 3;
 
-export const MCP_SCOPES = ["read", "chat.write", "task.write", "doc.write", "structure.write", "sidebar.write", "destructive.request"] as const;
+export const MCP_SCOPES = ["read", "chat.write", "task.read", "task.write", "doc.read", "doc.write", "structure.write",
+  "sidebar.write", "space.read", "space.write", "destructive.request"] as const;
 
 export const ACTION_TIERS: Record<string, Tier> = {
   "channel.list": 1, "channel.read": 1, "message.list": 1, "message.search": 1,
@@ -24,6 +25,8 @@ export const ACTION_TIERS: Record<string, Tier> = {
   "message.edit": 2, "message.read_state": 2, "message.delete": 3,
   "sidebar.list": 1, "sidebar.update": 2, "group.create": 2, "group.update": 2, "group.delete": 3,
   "channel.delete": 3, "channel.member_remove": 3, "task.delete": 3, "doc.delete": 3,
+  "space.list": 1, "space.read": 1, "space.templates": 1, "space.create": 2, "space.update": 2,
+  "space.rollback": 2, "space.share": 2, "space.present": 2, "approval.status": 1,
 };
 export const tierOf = (action: string): Tier | null => Object.hasOwn(ACTION_TIERS, action) ? ACTION_TIERS[action]! : null;
 export const roleFor = (action: string): ("owner" | "admin")[] | undefined =>
@@ -48,10 +51,16 @@ const ACTION_SCOPE: Record<string, string> = {
   "channel.update": "structure.write", "channel.member_role": "structure.write", "member.directory": "structure.write", "member.list": "read",
   "sidebar.list": "sidebar.write", "sidebar.update": "sidebar.write", "group.create": "sidebar.write",
   "group.update": "sidebar.write", "group.delete": "sidebar.write",
+  "space.list": "read", "space.read": "read", "space.templates": "read", "space.create": "space.write", "space.update": "space.write",
+  "space.rollback": "space.write", "space.share": "chat.write", "space.present": "space.write", "approval.status": "read",
+};
+const MCP_RESOURCE_READ: Record<string, "task" | "doc" | "space"> = {
+  "task.list": "task", "task.read": "task", "doc.list": "doc", "doc.read": "doc",
+  "space.list": "space", "space.read": "space",
 };
 export const DEFAULT_SCOPES: Record<PrincipalType, string[]> = {
   human: [...MCP_SCOPES, "ui.present"],
-  bot_internal: ["read", "chat.write", "structure.write", "task.write", "doc.write", "ui.present"],
+  bot_internal: ["read", "chat.write", "structure.write", "task.write", "doc.write", "space.write", "ui.present"],
   bot_external: ["read", "chat.write"], // companion: talk, never act structurally
 };
 
@@ -76,10 +85,15 @@ export function migrateAuthority(db: Database): void {
       decided_by TEXT, decided_at INTEGER, consumed_at INTEGER, result_json TEXT
     );
     CREATE INDEX IF NOT EXISTS approvals_approver ON approval_requests(approver_id, status, created_at);
+    CREATE INDEX IF NOT EXISTS approvals_requester ON approval_requests(requested_by, status, expires_at);
   `);
   db.transaction(() => {
     if (!db.query("SELECT 1 FROM pragma_table_info('approval_requests') WHERE name='mcp'").get())
       db.exec("ALTER TABLE approval_requests ADD COLUMN mcp INTEGER NOT NULL DEFAULT 0");
+    db.exec("CREATE TABLE IF NOT EXISTS authority_migrations (name TEXT PRIMARY KEY)");
+    if (db.query("INSERT OR IGNORE INTO authority_migrations VALUES ('spaces')").run().changes)
+      db.exec(`INSERT OR IGNORE INTO principal_scopes
+        SELECT id,'space.write' FROM principals WHERE type='bot_internal'`);
   }).immediate();
 }
 
@@ -186,6 +200,9 @@ export function createAuthority(db: Database, opts: { now?: () => number; hub?: 
     if (owner && owner.type !== "human") return deny("Owner is not human");
     const scopes = scopesOf(actorId);
     if (!scopes.includes(scope)) return deny(`Missing scope ${scope}`);
+    const resource = MCP_RESOURCE_READ[action];
+    if (resource && !scopes.includes(`${resource}.read`) && !scopes.includes(`${resource}.write`))
+      return deny(`Missing scope ${resource}.read`);
     if (tier === 3 && !scopes.includes("destructive.request")) return deny("Missing scope destructive.request");
     if (owner && !scopesOf(owner.id).includes(scope)) return deny(`Owner lacks scope ${scope}`);
     if (channelId) {

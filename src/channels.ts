@@ -284,6 +284,7 @@ export function createChannels(db: Database, hub?: EventHub) {
   function postMessage(input: {
     channelId: string; authorId: string; body: string;
     parentId?: number; idempotencyKey?: string; mentionUserIds?: string[];
+    passive?: boolean;
     beforeDispatch?: (message: Message) => void;
   }): { message: Message; replayed: boolean } | { error: string; status: number } {
     if (!channelExists(input.channelId)) return { error: "Channel not found", status: 404 };
@@ -306,7 +307,7 @@ export function createChannels(db: Database, hub?: EventHub) {
         return { message: getMessage(prior.id)!, replayed: true };
       }
     }
-    const mentions = parseMentions(input.channelId, input.body, input.mentionUserIds);
+    const mentions = input.passive ? [] : parseMentions(input.channelId, input.body, input.mentionUserIds);
     let id = 0;
     const pending: StreamEvent[] = [];
     db.transaction(() => {
@@ -321,7 +322,7 @@ export function createChannels(db: Database, hub?: EventHub) {
       }
       const message = getMessage(id)!;
       input.beforeDispatch?.(message);
-      onMessage?.(message);
+      if (!input.passive) onMessage?.(message);
       pending.push(recordEvent(db, {
         type: "message.created", channelId: input.channelId, actorId: input.authorId,
         payload: { message },
@@ -459,9 +460,9 @@ export function createChannels(db: Database, hub?: EventHub) {
     const updated = getMessage(messageId)!;
     if (hub) {
       db.query(`UPDATE stream_events SET payload=json_set(payload,'$.message',json(?))
-        WHERE channel_id=? AND type IN ('message.created','mention') AND json_extract(payload,'$.message.id')=?`)
+        WHERE channel_id=? AND type IN ('message.created','mention','messages.changed') AND json_extract(payload,'$.message.id')=?`)
         .run(JSON.stringify(updated), channelId, messageId);
-      hub.invalidate({ type: "messages.changed", channelId, actorId });
+      hub.invalidate({ type: "messages.changed", channelId, actorId, payload: { message: updated } });
     }
     return { message: updated };
   }).immediate;

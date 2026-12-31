@@ -188,12 +188,24 @@ export function createDocs(db: Database, hub: EventHub, authority: Authority, op
     return { doc, url: signedUrl(id, input.uploaderId) };
   }
 
-  function listDocs(channelId: string, userId: string, mcp = false) {
-    const decision = (mcp ? authority.authorizeMcp : authority.authorize)({ actorId: userId, action: "doc.list", channelId });
+  function listDocs(channelId: string, userId: string) {
+    const decision = authority.authorize({ actorId: userId, action: "doc.list", channelId });
     if (!decision.allow) return { error: decision.reason, status: 403 };
     const rows = db.query("SELECT * FROM documents WHERE channel_id=? ORDER BY created_at DESC LIMIT 200")
       .all(channelId) as any[];
     return { docs: rows.map((r) => ({ ...rowToDoc(r), url: signedUrl(r.id, userId) })) };
+  }
+
+  function listForMcp(channelId: string, userId: string, { before, limit = 50 }: { before?: string; limit?: number }) {
+    const decision = authority.authorizeMcp({ actorId: userId, action: "doc.list", channelId });
+    if (!decision.allow) return { error: decision.reason, status: 403 };
+    const cursor = before === undefined ? null : getRow(before);
+    if (before !== undefined && cursor?.channel_id !== channelId) return { error: "Document cursor not found", status: 404 };
+    const rows = db.query(`SELECT * FROM documents WHERE channel_id=?
+      ${cursor ? "AND (created_at,id)<(?,?)" : ""} ORDER BY created_at DESC,id DESC LIMIT ?`)
+      .all(channelId, ...(cursor ? [cursor.created_at, cursor.id] : []), limit + 1) as DocRow[];
+    const page = rows.slice(0, limit);
+    return { docs: page.map(rowToDoc), nextBefore: rows.length > limit ? page.at(-1)!.id : null };
   }
 
   function getDoc(docId: string, userId: string, mcpChannelId?: string) {
@@ -203,6 +215,19 @@ export function createDocs(db: Database, hub: EventHub, authority: Authority, op
     const decision = (mcpChannelId === undefined ? authority.authorize : authority.authorizeMcp)({ actorId: userId, action: "doc.read", channelId: r.channel_id });
     if (!decision.allow) return { error: decision.reason, status: 403 };
     return { doc: { ...rowToDoc(r), url: signedUrl(docId, userId) } };
+  }
+
+  async function readForMcp(channelId: string, docId: string, actorId: string) {
+    const found = getDoc(docId, actorId, channelId);
+    if ("error" in found) return found;
+    const row = getRow(docId)!;
+    let bytes: ArrayBuffer;
+    try { bytes = await fileAt(row.storage_path).arrayBuffer(); }
+    catch { return { error: "File missing from storage", status: 410 }; }
+    const current = getDoc(docId, actorId, channelId);
+    if ("error" in current) return current;
+    const { url, ...doc } = current.doc;
+    return { doc, encoding: "base64", data: Buffer.from(bytes).toString("base64") };
   }
 
   /** Serve bytes for a signed URL. Membership re-checked: a leaked URL
@@ -268,6 +293,6 @@ export function createDocs(db: Database, hub: EventHub, authority: Authority, op
     return { ok: true };
   }).immediate;
 
-  return { upload, listDocs, getDoc, deleteDoc, serveSigned, present, readForBot, signedUrl, verifySigned, dir };
+  return { upload, listDocs, listForMcp, getDoc, deleteDoc, serveSigned, present, readForBot, readForMcp, signedUrl, verifySigned, dir };
 }
 export type Docs = ReturnType<typeof createDocs>;

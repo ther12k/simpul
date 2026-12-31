@@ -10,7 +10,8 @@ import type { Database } from "bun:sqlite";
 export type StreamEvent = {
   id: number;
   type: "message.created" | "mention" | "channel.created" | "channel.member_added" | "doc.presented" | "doc.uploaded" |
-    "task.changed" | "approval.changed" | "sidebar.changed" | "channel.changed" | "messages.changed";
+    "task.changed" | "approval.changed" | "sidebar.changed" | "channel.changed" | "messages.changed" |
+    "space.changed" | "space.presented";
   channelId: string | null;
   actorId: string;
   targetUserId: string | null;
@@ -105,10 +106,11 @@ export function createEventHub(db: Database) {
   const invalidations = new Set<number>();
   /** Record with the mutation; wake readers only after the outer transaction unwinds. */
   function invalidate(input: {
-    type: "task.changed" | "approval.changed" | "sidebar.changed" | "channel.changed" | "messages.changed" | "doc.uploaded"; actorId: string;
-    channelId?: string | null; targetUserId?: string | null;
+    type: "task.changed" | "approval.changed" | "sidebar.changed" | "channel.changed" | "messages.changed" |
+      "doc.uploaded" | "space.changed" | "space.presented"; actorId: string;
+    channelId?: string | null; targetUserId?: string | null; payload?: object;
   }) {
-    const { id } = recordEvent(db, { ...input, payload: {} });
+    const { id } = recordEvent(db, { ...input, payload: input.payload ?? {} });
     if (invalidations.size === 0) queueMicrotask(() => {
       const committed = [...invalidations];
       invalidations.clear();

@@ -8,6 +8,11 @@ export type Approval = {
 const labels: Record<string, string> = {
   "channel.delete": "Delete channel",
   "task.delete": "Delete task",
+  "doc.delete": "Delete document",
+  "message.delete": "Delete message",
+  "group.delete": "Delete sidebar category",
+  "channel.member_remove": "Remove member",
+  "channel.member_role": "Change member role",
   "channel.create": "Create channel",
   "task.create": "Create task",
 };

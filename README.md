@@ -2,7 +2,7 @@
 
 Team chat + workgroups + personal AI bot. Slack/Bitrix-like, agent-first.
 
-Every user has a personal bot inside the app (Luna by default, or bring your own key/model). Only the internal bot can do internal actions: create threads/channels, bring you to a page, present a document to front, create tasks/events/spaces. External bots (Dot, Muse, your own) join as companions only: chat and reply, no UI control.
+Every user has a personal bot (Luna by default, or bring your own key/model). External agents connect as companions. By default they can read and reply in selected conversations; explicit MCP grants let them operate more of the workspace without controlling anyone's browser.
 
 Scope: channels, workgroups, DMs, threads, mentions, tasks, events, document upload + internal viewer, simple HTML spaces from templates. No CRM.
 
@@ -77,6 +77,81 @@ bootstrap again. No email/password recovery by design in phase 1.
 - Document tools send metadata and taint-wrapped text, never signed viewer
   links. Signed links pasted into a prompt or document are removed before a
   model call.
+
+## Workspace Sidebar
+Channels, Workgroups (WAG), and Direct messages have separate unread totals.
+Use the options beside a section to create a conversation or category, and the
+options beside a conversation to move it or change its order. Collapse, order,
+and categories belong to your account. They do not grant conversation access.
+
+## Connect an MCP Client
+In **My Bot → Companions**, choose the allowed channels/workgroups and opt into
+only the grants the client needs. The token is shown once. Use a secret store
+or the client's credential facility.
+
+| Client setting | Value |
+| --- | --- |
+| Transport | Streamable HTTP |
+| Server URL | `https://your-simpul-origin/mcp` (`http://localhost:3000/mcp` for local dev) |
+| Header on every request | `Authorization: Bearer <companion-token>` |
+
+This is a stateless, JSON-response MCP server. Use `initialize`, then
+`tools/list` for names, descriptions, schemas and read/destructive annotations.
+POST accepts `application/json` and requires the client to advertise both
+`application/json` and `text/event-stream` in `Accept`. No browser session,
+OAuth flow, session ID or standalone event stream is needed. For example,
+after initialization:
+
+```sh
+curl "$SIMPUL_URL/mcp" \
+  -H "Authorization: Bearer $SIMPUL_COMPANION_TOKEN" \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'Content-Type: application/json' \
+  --data '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+```
+
+All tools are discoverable, but calls are checked against the token's grants,
+the owner's current role and membership, the token's allowlist, and companion
+membership. Start with `channel.list`; use `kind: "workgroup"` for WAGs. DMs
+and unlinked personal tasks are never exposed. New channels created using
+`channel.create` are owned by the human and granted to that token.
+
+| Grant | Operations |
+| --- | --- |
+| `read` | Channel details, members, messages, threads, message search, template catalog and request status |
+| `chat.write` | Post, reply, edit the companion's own messages, mark its messages read, share a Space |
+| `structure.write` | Create/rename channels and WAGs, find humans to invite, add members; owner/admin where applicable |
+| `sidebar.write` | Read and organize the owner's categories and sidebar; conversation placements are filtered to grants |
+| `task.read` / `task.write` | Read linked tasks / also create and update tasks, assignments and checklists |
+| `doc.read` / `doc.write` | Read documents / also upload validated documents |
+| `space.read` / `space.write` | Read Spaces / also create, revise, restore and announce template Spaces |
+| `destructive.request` | In addition to the relevant write grant, request deletion, member removal or a role change |
+
+The default token remains `read` + `chat.write`; the legacy companion HTTP
+endpoint does not inherit additional grants. `doc.upload` accepts standard
+base64 and the same file types and 10 MiB limit as the web app. `doc.read` puts
+base64 bytes in `structuredContent.data` rather than issuing a signed link.
+
+Destructive tools return an `approvalId`. Only the human owner can approve the
+displayed exact arguments from **Approvals**, once and within 15 minutes.
+`approval.status` lets the requesting companion poll the outcome. Role,
+membership, scopes, and revocation are checked again before execution.
+Calls, denials and approvals appear in the owner's audit log. Revoke a token
+in **My Bot** to stop new calls and block its outstanding requests.
+
+## Spaces
+Open a conversation's **Spaces** tab and pick Brief, Checklist, or Metrics.
+Templates accept structured data only. Simpul renders escaped HTML, serves it
+to conversation members, and displays it in a sandboxed iframe. Editing creates
+a new version, and restoring copies an older version without erasing history.
+Share posts a version-specific link in chat. Present announces a version;
+other participants must choose to open it. The personal bot can also present
+privately to its owner, while MCP can only announce to the conversation.
+
+Ask your personal bot to build, share, or present a Space in its conversation,
+or use `space.templates`, `space.create`, `space.update`, `space.versions`,
+`space.rollback`, `space.share`, and `space.present` over MCP. Template examples
+and schemas are available through `space.templates`.
 
 ## Runbook
 - Run: `bun install && bun run build:client && bun run dev` (env: SIMPUL_DB, SIMPUL_FILES_DIR, SIMPUL_LUNA_*)

@@ -5,11 +5,15 @@ import { createAuth, ORIGIN, type Role } from "./auth";
 import { createChannels } from "./channels";
 import { createEventHub } from "./events";
 import { createBot, type BotOpts } from "./bot";
-import { createAuthority } from "./authority";
+import { createAuthority, MCP_SCOPES } from "./authority";
 import { createTasks } from "./tasks";
 import { createDocs, MAX_DOC_BYTES } from "./docs";
 import { createAttach, type AttachOpts } from "./attach";
 import { drainFileDeletions } from "./retention";
+import { channelMove, createSidebar, groupCreate, groupUpdate, sectionUpdate } from "./sidebar";
+import { createMcp } from "./mcp";
+import { createSpaces, renderSpace } from "./spaces";
+import { spaceCatalog, spaceContent, spaceVersion } from "./space-templates";
 
 export const LUGAS_PIN = "fde54d6303853479cc5f5a28da2383538c5a8b32";
 
@@ -84,6 +88,8 @@ const taskPatchBody = z.object({
   dueAt: z.number().int().positive().nullable().optional(),
   status: z.enum(["open", "doing", "done", "cancelled"]).optional(),
 });
+const spaceParams = z.object({ id: z.string().min(1), spaceId: z.string().min(1) });
+const spaceVersionQuery = z.object({ version: z.coerce.number().int().positive().optional() });
 
 export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: AttachOpts = {}) {
   const auth = createAuth(db);
@@ -93,11 +99,19 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
   const tasks = createTasks(db, authority, { hub });
   const docs = createDocs(db, hub, authority);
   const attach = createAttach(db, channels, authority, attachOpts);
-  const bot = createBot(db, channels, { ...botOpts, authority, tasks, docs,
+  const sidebar = createSidebar(db, channels, hub);
+  const spaces = createSpaces(db, channels, authority, hub);
+  const mcp = createMcp({ db, channels, authority, attach, tasks, docs, sidebar, spaces, origin: ORIGIN });
+  const bot = createBot(db, channels, { ...botOpts, authority, tasks, docs, spaces,
     adapterFor: botOpts.adapterFor ?? (botOpts.adapter ? undefined : attach.adapterFor) });
   channels.onMessagePosted(bot.enqueueForMessage);
   /** Execute an approved Tier3 action with its stored exact args only. */
-  const executeApproved = (action: string, args: Record<string, unknown>, actorId: string) => {
+  const executeApproved = (action: string, args: Record<string, unknown>, actorId: string, mcpRequester?: string) => {
+    if (mcpRequester) {
+      const r = mcp.executeApproved(action, args, actorId);
+      if ("error" in r) throw new Error(String(r.error));
+      return r;
+    }
     if (action === "channel.delete") {
       const r = channels.deleteChannel(String(args.channelId ?? ""));
       if ("error" in r) throw new Error(r.error);
@@ -124,6 +138,9 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
   };
   const fail = (r: { error?: string; status?: number }) =>
     problem(r.status!, { title: r.error!, status: r.status! });
+  const reply = <T extends object>(r: T | { error: string; status: number }, status: 200 | 201 = 200) =>
+    "error" in r && "status" in r && typeof r.error === "string" && typeof r.status === "number"
+      ? fail({ error: r.error, status: r.status }) : json(status, r);
   const { passkeys, sessions, csrf, authRate } = auth;
   return defineApp({
   services: { startBotWorker: (intervalMs?: number) => {
@@ -314,6 +331,30 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
         },
       }),
     },
+    "/api/sidebar": {
+      GET: route({ before: [sessions.guard()],
+        handler: (ctx) => json(200, sidebar.list(ctx.session!.data.userId)) }),
+    },
+    "/api/sidebar/section": {
+      POST: route({ before: [csrf, sessions.guard()], body: sectionUpdate,
+        handler: (ctx) => reply(sidebar.updateSection(ctx.session!.data.userId, ctx.body)) }),
+    },
+    "/api/sidebar/move": {
+      POST: route({ before: [csrf, sessions.guard()], body: channelMove,
+        handler: (ctx) => reply(sidebar.move(ctx.session!.data.userId, ctx.body)) }),
+    },
+    "/api/sidebar/groups": {
+      POST: route({ before: [csrf, sessions.guard()], body: groupCreate,
+        handler: (ctx) => reply(sidebar.createGroup(ctx.session!.data.userId, ctx.body), 201) }),
+    },
+    "/api/sidebar/groups/update": {
+      POST: route({ before: [csrf, sessions.guard()], body: groupUpdate,
+        handler: (ctx) => reply(sidebar.updateGroup(ctx.session!.data.userId, ctx.body)) }),
+    },
+    "/api/sidebar/groups/:id": {
+      DELETE: route({ before: [csrf, sessions.guard()], params: channelParams,
+        handler: (ctx) => reply(sidebar.deleteGroup(ctx.session!.data.userId, ctx.params.id)) }),
+    },
     "/api/channels/:id": {
       GET: route({
         before: [sessions.guard()],
@@ -459,7 +500,7 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
         handler: (ctx) => {
           const r = authority.approve(ctx.params.id, ctx.session!.data.userId, executeApproved);
           if ("error" in r) return problem(r.status!, { title: r.error, status: r.status! });
-          if (r.approval.action === "channel.delete") drainFileDeletions(db, docs.dir);
+          if (r.approval.action === "channel.delete" || r.approval.action === "doc.delete") drainFileDeletions(db, docs.dir);
           return json(200, { approval: r.approval, result: r.result });
         },
       }),
@@ -612,6 +653,56 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
         },
       }),
     },
+    "/api/spaces/templates": {
+      GET: route({ before: [sessions.guard()], handler: () => json(200, { templates: spaceCatalog() }) }),
+    },
+    "/api/channels/:id/spaces": {
+      GET: route({ before: [sessions.guard()], params: channelParams, handler: (ctx) =>
+        reply(spaces.list({ actorId: ctx.session!.data.userId, channelId: ctx.params.id })) }),
+      POST: route({ before: [csrf, sessions.guard()], params: channelParams, body: spaceContent, handler: (ctx) =>
+        reply(spaces.create({ actorId: ctx.session!.data.userId, channelId: ctx.params.id }, ctx.body), 201) }),
+    },
+    "/api/channels/:id/spaces/:spaceId": {
+      GET: route({ before: [sessions.guard()], params: spaceParams, query: spaceVersionQuery, handler: (ctx) =>
+        reply(spaces.get({ actorId: ctx.session!.data.userId, channelId: ctx.params.id }, ctx.params.spaceId, ctx.query.version)) }),
+      POST: route({ before: [csrf, sessions.guard()], params: spaceParams,
+        body: z.strictObject({ expectedVersion: spaceVersion, content: spaceContent }), handler: (ctx) =>
+          reply(spaces.revise({ actorId: ctx.session!.data.userId, channelId: ctx.params.id },
+            ctx.params.spaceId, ctx.body.expectedVersion, { content: ctx.body.content }), 201) }),
+    },
+    "/api/channels/:id/spaces/:spaceId/versions": {
+      GET: route({ before: [sessions.guard()], params: spaceParams,
+        query: z.object({ before: z.coerce.number().int().positive().optional() }), handler: (ctx) =>
+          reply(spaces.versions({ actorId: ctx.session!.data.userId, channelId: ctx.params.id }, ctx.params.spaceId, ctx.query.before)) }),
+    },
+    "/api/channels/:id/spaces/:spaceId/rollback": {
+      POST: route({ before: [csrf, sessions.guard()], params: spaceParams,
+        body: z.strictObject({ expectedVersion: spaceVersion, version: spaceVersion }), handler: (ctx) =>
+          reply(spaces.revise({ actorId: ctx.session!.data.userId, channelId: ctx.params.id },
+            ctx.params.spaceId, ctx.body.expectedVersion, { version: ctx.body.version }), 201) }),
+    },
+    "/api/channels/:id/spaces/:spaceId/share": {
+      POST: route({ before: [csrf, sessions.guard()], params: spaceParams,
+        body: z.strictObject({ version: spaceVersion.optional() }), handler: (ctx) =>
+          reply(spaces.share({ actorId: ctx.session!.data.userId, channelId: ctx.params.id }, ctx.params.spaceId, ctx.body.version)) }),
+    },
+    "/api/channels/:id/spaces/:spaceId/present": {
+      POST: route({ before: [csrf, sessions.guard()], params: spaceParams,
+        body: z.strictObject({ version: spaceVersion.optional(), scope: z.enum(["self", "channel"]) }), handler: (ctx) =>
+          reply(spaces.present({ actorId: ctx.session!.data.userId, channelId: ctx.params.id },
+            ctx.params.spaceId, ctx.body.version, ctx.body.scope)) }),
+    },
+    "/api/channels/:id/spaces/:spaceId/html": {
+      GET: route({ before: [sessions.guard()], params: spaceParams, query: spaceVersionQuery, handler: (ctx) => {
+        const r = spaces.get({ actorId: ctx.session!.data.userId, channelId: ctx.params.id }, ctx.params.spaceId, ctx.query.version);
+        if ("error" in r) return fail(r);
+        return new Response(renderSpace(r.space), { headers: {
+          "content-type": "text/html; charset=utf-8", "cache-control": "private, no-store",
+          "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
+          "content-security-policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+        } });
+      } }),
+    },
     "/files/:id": {
       GET: route({
         params: channelParams,
@@ -665,8 +756,8 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
     "/api/bot/companions": {
       POST: route({ before: [csrf, sessions.guard()],
         body: z.object({ name: z.string().trim().min(1).max(80),
-          channelIds: z.array(z.string().min(1)).min(1).max(100),
-          scopes: z.array(z.enum(["read", "chat.write"])).optional() }),
+          channelIds: z.array(z.string().min(1)).max(100),
+          scopes: z.array(z.enum(MCP_SCOPES)).max(MCP_SCOPES.length).optional() }),
         handler: (ctx) => {
           const r = attach.attachCompanion(ctx.session!.data.userId, ctx.body as any);
           if ("error" in r) return fail(r);
@@ -702,6 +793,11 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
           const r = attach.companionAction(c, body.action, body.args ?? {});
           return json(r.status as 200, r.body);
         } }),
+    },
+    "/mcp": {
+      GET: route({ handler: (ctx) => mcp.handle(ctx.request) }),
+      POST: route({ handler: (ctx) => mcp.handle(ctx.request) }),
+      DELETE: route({ handler: (ctx) => mcp.handle(ctx.request) }),
     },
     "/api/search": {
       GET: route({

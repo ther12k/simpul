@@ -32,10 +32,13 @@ const write = (client: Page, path: string, data: unknown) => client.request.post
   data, headers: { origin: new URL(client.url()).origin },
 });
 
-test("desktop workspace search, members, agent settings, BYOK and companion lifecycle", async ({ page }) => {
+test("desktop workspace search, members, agent settings, BYOK and companion lifecycle", async ({ page }, testInfo) => {
   await page.goto("/");
   await passkey(page);
-  await register(page, "Desktop");
+  const name = `Desktop${testInfo.repeatEachIndex}-${testInfo.retry}`;
+  const botName = `${name}Bot`;
+  const chat = page.getByRole("main");
+  await register(page, name);
   await createChannel(page, "operations");
   await page.getByLabel("Message", { exact: true }).fill("shipment checklist");
   await page.getByRole("button", { name: "Send", exact: true }).click();
@@ -48,21 +51,21 @@ test("desktop workspace search, members, agent settings, BYOK and companion life
   await expect(page.getByRole("heading", { name: "Thread", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Close thread" }).click();
   await page.getByRole("button", { name: "Channel members" }).click();
-  await page.getByLabel("New member").selectOption({ label: "DesktopBot" });
+  await page.getByLabel("New member").selectOption({ label: botName });
   await page.getByRole("button", { name: "Add member" }).click();
-  await expect(page.getByRole("main").getByText("DesktopBot", { exact: true })).toBeVisible();
+  await expect(chat.getByText(botName, { exact: true }).and(chat.locator("span"))).toBeVisible();
   await page.getByRole("button", { name: "My Bot" }).click();
-  await expect(page.getByText("DesktopBot · Available")).toBeVisible();
+  await expect(page.getByText(`${botName} · Available`, { exact: true })).toBeVisible();
   if (await page.getByLabel("Stop all bots").count()) {
     await page.getByLabel("Stop all bots").click();
-    await expect(page.getByText("DesktopBot · Stopped")).toBeVisible();
+    await expect(page.getByText(`${botName} · Stopped`, { exact: true })).toBeVisible();
     await page.getByLabel("Stop all bots").click();
-    await expect(page.getByText("DesktopBot · Available")).toBeVisible();
+    await expect(page.getByText(`${botName} · Available`, { exact: true })).toBeVisible();
   }
   await page.getByLabel("Stop my bot").click();
-  await expect(page.getByText("DesktopBot · Stopped")).toBeVisible();
+  await expect(page.getByText(`${botName} · Stopped`, { exact: true })).toBeVisible();
   await page.getByLabel("Stop my bot").click();
-  await expect(page.getByText("DesktopBot · Available")).toBeVisible();
+  await expect(page.getByText(`${botName} · Available`, { exact: true })).toBeVisible();
   await page.getByLabel("BYOK endpoint").fill("https://model.example/v1");
   await page.getByLabel("Model ID").fill("workspace-model");
   await page.getByLabel("API key").fill("test-only-key");
@@ -88,8 +91,10 @@ test("desktop workspace search, members, agent settings, BYOK and companion life
   await page.getByRole("button", { name: "Conversation panel" }).click();
   await page.getByRole("button", { name: "Personal Bot", exact: true }).click();
   await page.getByRole("button", { name: "Message bot", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "DesktopBot", exact: true })).toBeVisible();
-  await page.getByLabel("Message", { exact: true }).fill("Plain request without a mention");
+  await expect(chat.getByRole("heading", { name: botName, exact: true })).toBeVisible();
+  const botMessage = chat.getByLabel("Message", { exact: true });
+  await botMessage.fill("Plain request without a mention");
+  await expect(botMessage).toHaveValue("Plain request without a mention");
   await page.getByRole("button", { name: "Send", exact: true }).click();
   await page.getByRole("button", { name: "1 reply 1 unread", exact: true }).click();
   await expect(page.getByLabel("Thread messages").getByText("Personal bot reply")).toBeVisible();
@@ -462,4 +467,123 @@ test("mobile starts in chat, opens tasks and docs as separate views, and logout 
   await expect(page.getByText("private task", { exact: true })).toHaveCount(0);
   await nav.getByRole("button", { name: "Docs" }).click();
   await expect(page.getByText("report.txt", { exact: true })).toHaveCount(0);
+});
+
+test("desktop sidebar persists section order, collapsed categories, and grouped unread counts per user", async ({ page, browser }, testInfo) => {
+  await page.goto("/");
+  await passkey(page);
+  await register(page, "Sidebar Owner");
+  const button = (name: string, on = page) => on.getByRole("button", { name, exact: true });
+  const options = (name: string) => button(`Options for ${name}`);
+  await options("Channels").click();
+  await button("New channel").click();
+  await page.getByLabel("Channel name", { exact: true }).fill("Morning channel");
+  await button("Create channel").click();
+  await expect(page.getByRole("heading", { name: "# Morning channel" })).toBeVisible();
+  await options("Workgroups (WAG)").click();
+  await button("New workgroup").click();
+  await page.getByLabel("Workgroup name", { exact: true }).fill("Shift WAG");
+  await button("Create workgroup").click();
+  await expect(page.getByRole("heading", { name: "Shift WAG" })).toBeVisible();
+  await options("Workgroups (WAG)").click();
+  await button("Move Workgroups (WAG) up").click();
+  await button("New category").click();
+  await page.getByLabel("Category name").fill("Ops");
+  await button("Create category").click();
+  await options("Ops").click();
+  await button("Rename").click();
+  await page.getByLabel("Category name").fill("Local ops");
+  await button("Save name").click();
+  await options("Shift WAG").click();
+  await page.getByLabel("Category for Shift WAG").selectOption({ label: "Local ops" });
+  const group = page.getByRole("group", { name: "Local ops", exact: true });
+  await expect(group.getByRole("button", { name: "Shift WAG", exact: true })).toBeVisible();
+  await button("Local ops").click();
+  await expect(group.getByRole("button", { name: "Shift WAG", exact: true })).toHaveCount(0);
+  await button("Channels").click();
+  await page.reload();
+  await expect(button("Channels")).toHaveAttribute("aria-expanded", "false");
+  await expect(button("Local ops")).toHaveAttribute("aria-expanded", "false");
+  expect(await page.locator(".sidebar-section").evaluateAll((el) => el.map((e) => e.getAttribute("aria-label"))))
+    .toEqual(["Workgroups (WAG)", "Channels", "Direct messages"]);
+
+  const context = await browser.newContext();
+  try {
+    const peer = await context.newPage();
+    await peer.goto(new URL(page.url()).origin);
+    await passkey(peer);
+    await register(peer, "Sidebar Peer");
+    const member = (await (await peer.request.get("/api/auth/status")).json()).user;
+    const { channels } = await (await page.request.get("/api/channels")).json();
+    const id = channels.find((c: { kind: string }) => c.kind === "workgroup").id;
+    expect((await write(page, `/api/channels/${id}/members`, { userId: member.id })).status()).toBe(201);
+    const rail = page.getByRole("navigation", { name: "Desktop workspace views" });
+    await rail.getByRole("button", { name: "Tasks", exact: true }).click();
+    await expect(button("Shift WAG", peer)).toBeVisible();
+    await expect(peer.getByRole("group", { name: "Local ops" })).toHaveCount(0);
+    expect((await write(peer, `/api/channels/${id}/messages`, { body: "Waiting in the WAG" })).status()).toBe(201);
+    await expect(group.locator(".badge")).toHaveText("1");
+    await expect(page.getByRole("region", { name: "Workgroups (WAG)" }).locator(".sidebar-section-head .badge")).toHaveText("1");
+    await page.screenshot({ path: testInfo.outputPath("sidebar-grouped-unread.png"), animations: "disabled" });
+    await group.getByRole("button", { name: /^Local ops/ }).click();
+    await expect(group.getByRole("button", { name: /^Shift WAG/ })).toHaveText(/Shift WAG1/);
+    await group.getByRole("button", { name: /^Shift WAG/ }).click();
+    await expect(page.getByLabel("Messages", { exact: true }).getByText("Waiting in the WAG")).toBeVisible();
+    await expect(group.locator(".badge")).toHaveCount(0);
+  } finally { await context.close(); }
+});
+
+test("Spaces edit, restore, share and announce a sandboxed version without forcing another viewer", async ({ page, browser }, testInfo) => {
+  await page.goto("/");
+  await passkey(page);
+  await register(page, "Space Owner");
+  const context = await browser.newContext();
+  try {
+    const peer = await context.newPage();
+    await peer.goto(new URL(page.url()).origin);
+    await passkey(peer);
+    await register(peer, "Space Peer");
+    const member = (await (await peer.request.get("/api/auth/status")).json()).user;
+    await createChannel(page, "space-room", [member.id]);
+    await expect(peer.getByRole("heading", { name: "# space-room" })).toBeVisible();
+    const nav = page.getByRole("navigation", { name: "Conversation views" });
+    const main = page.getByRole("main");
+    const button = (name: string) => main.getByRole("button", { name, exact: true });
+    await nav.getByRole("button", { name: "Spaces", exact: true }).click();
+    await button("New Space").click();
+    await page.getByLabel("Space title").fill("Shift handoff");
+    const literal = "<script>window.injected = true</script>";
+    await page.getByLabel("Summary").fill(literal);
+    await button("Save Space").click();
+    const iframe = page.locator('iframe[title="Space preview: Shift handoff"]');
+    const preview = iframe.contentFrame();
+    await expect(preview.getByText(literal, { exact: true })).toBeVisible();
+    await expect(preview.locator("script")).toHaveCount(0);
+    await expect(iframe).toHaveAttribute("sandbox", "");
+    await page.screenshot({ path: testInfo.outputPath("space-preview-desktop.png"), animations: "disabled" });
+    await button("Edit").click();
+    await page.getByLabel("Summary").fill("Revised handoff");
+    await button("Save Space").click();
+    await expect(preview.getByText("Revised handoff", { exact: true })).toBeVisible();
+    await button("Versions").click();
+    await button("Restore v1").click();
+    await button("Confirm restore v1").click();
+    await expect(preview.getByText(literal, { exact: true })).toBeVisible();
+    await expect(iframe).toHaveAttribute("src", /version=3$/);
+    await button("Share").click();
+    await button("Present").click();
+    await expect(peer.getByText("presented to this conversation")).toBeVisible();
+    await expect(peer.locator("iframe")).toHaveCount(0);
+    await peer.getByRole("button", { name: "View Space", exact: true }).click();
+    await expect(peer.frameLocator('iframe[title="Space preview: Shift handoff"]').getByText(literal, { exact: true })).toBeVisible();
+    await peer.setViewportSize({ width: 320, height: 740 });
+    expect(await peer.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+    await peer.screenshot({ path: testInfo.outputPath("space-preview-mobile.png"), animations: "disabled" });
+    await nav.getByRole("button", { name: "Messages", exact: true }).click();
+    const link = main.getByRole("link", { name: "Open Space · v3" });
+    await expect(link).toBeVisible();
+    const sharedUrl = await link.getAttribute("href");
+    await peer.goto(sharedUrl!);
+    await expect(peer.frameLocator('iframe[title="Space preview: Shift handoff"]').getByText(literal, { exact: true })).toBeVisible();
+  } finally { await context.close(); }
 });

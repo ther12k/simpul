@@ -5,6 +5,19 @@ type Bot = { id: string; name: string; killed: boolean };
 type Model = { kind: "luna" | "byok"; baseUrl: string | null; model: string | null };
 type Companion = { id: string; name: string; channelIds: string[]; scopes: string[]; revokedAt: number | null };
 type Audit = { id: number; action: string; target: string | null; at: number };
+const grants = {
+  "chat.write": "Allow posting",
+  "structure.write": "Manage channels, workgroups and members",
+  "sidebar.write": "Organize my sidebar",
+  "task.read": "Read linked tasks",
+  "task.write": "Manage tasks",
+  "doc.read": "Read documents",
+  "doc.write": "Upload and manage documents",
+  "space.read": "Read Spaces",
+  "space.write": "Build and present Spaces",
+  "destructive.request": "Request destructive approvals",
+} as const;
+type Grant = keyof typeof grants;
 type Props = {
   admin: boolean; channels: Channel[];
   get: (path: string) => Promise<any>;
@@ -23,7 +36,7 @@ export function AgentControls({ admin, channels, get, post }: Props) {
   const [testId, setTestId] = useState("");
   const [name, setName] = useState("");
   const [scopeChannels, setScopeChannels] = useState<string[]>([]);
-  const [canPost, setCanPost] = useState(true);
+  const [permissions, setPermissions] = useState<Grant[]>(["chat.write"]);
   const [credential, setCredential] = useState<{ id: string; token: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -83,7 +96,8 @@ export function AgentControls({ admin, channels, get, post }: Props) {
     <section className="settings-band">
       <h3>Companions</h3>
       {companions.map((c) => <div className="task" key={c.id}>
-        <span>{c.name} · {c.revokedAt !== null ? "Revoked" : c.scopes.includes("chat.write") ? "Read + post" : "Read only"}</span>
+        <span>{c.name} · {c.revokedAt !== null ? "Revoked" : c.scopes.some((s) => s !== "read" && s !== "chat.write")
+          ? c.scopes.join(", ") : c.scopes.includes("chat.write") ? "Read + post" : "Read only"}</span>
         {c.revokedAt === null && <button disabled={busy} onClick={() => void act(async () => {
           await post(`/api/bot/companions/${c.id}/revoke`, {});
           if (credential?.id === c.id) setCredential(null);
@@ -93,9 +107,9 @@ export function AgentControls({ admin, channels, get, post }: Props) {
         e.preventDefault();
         void act(async () => {
           const result = await post("/api/bot/companions", { name, channelIds: scopeChannels,
-            scopes: canPost ? ["read", "chat.write"] : ["read"] });
+            scopes: ["read", ...permissions] });
           setCredential({ id: result.companion.id, token: result.token });
-          setName(""); setScopeChannels([]);
+          setName(""); setScopeChannels([]); setPermissions(["chat.write"]);
         });
       }}>
         <label>Companion name<input value={name} onChange={(e) => setName(e.target.value)} required maxLength={80} /></label>
@@ -105,10 +119,19 @@ export function AgentControls({ admin, channels, get, post }: Props) {
               onChange={(e) => setScopeChannels((ids) => e.target.checked ? [...ids, c.id] : ids.filter(id => id !== c.id))} /> {c.name}
           </label>)}
         </fieldset>
-        <label><input type="checkbox" checked={canPost} onChange={(e) => setCanPost(e.target.checked)} /> Allow posting</label>
-        <button className="primary" disabled={busy || !scopeChannels.length}>Attach companion</button>
+        <fieldset disabled={busy}><legend>MCP grants</legend>
+          {(Object.entries(grants) as [Grant, string][]).map(([scope, label]) => <label key={scope}>
+            <input type="checkbox" checked={permissions.includes(scope)} onChange={(e) => {
+              const checked = e.target.checked;
+              setPermissions((current) => checked ? [...current, scope] : current.filter((s) => s !== scope));
+            }} /> {label}
+          </label>)}
+        </fieldset>
+        <button className="primary" disabled={busy || (!scopeChannels.length &&
+          !permissions.includes("structure.write") && !permissions.includes("sidebar.write"))}>Attach companion</button>
       </form>
       {credential && <div className="fields">
+        <label>MCP endpoint<input readOnly value={new URL("/mcp", location.origin).href} onFocus={(e) => e.target.select()} /></label>
         <label>Companion token (shown once)<input readOnly value={credential.token} onFocus={(e) => e.target.select()} /></label>
         <button onClick={() => setCredential(null)}>Dismiss token</button>
       </div>}
