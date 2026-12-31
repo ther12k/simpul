@@ -6,7 +6,7 @@ import { Bot as BotIcon, ClipboardList, FileText, ListChecks, LogOut, MessageCir
 import { AgentControls } from "./agent";
 import { ApprovalQueue, type Approval } from "./approvals";
 import { ConversationSidebar } from "./sidebar";
-import { SpacesPanel, type SpaceRef, type SpaceSummary } from "./spaces";
+import { SpacesPanel, type SpaceDraft, type SpaceRef, type SpaceSummary } from "./spaces";
 import type { SidebarState } from "../sidebar";
 import type { ChannelKind } from "../channels";
 
@@ -147,7 +147,7 @@ button:disabled{opacity:.5;cursor:default}.toast{max-width:calc(100vw - 28px)}
 .spaces-panel{min-width:0}.space-heading,.space-viewer header{justify-content:space-between}
 .space-viewer{display:grid;gap:10px;margin-bottom:16px}.space-viewer h4{font-size:16px;margin:0}
 .space-viewer iframe{width:100%;height:clamp(220px,48dvh,520px);border:1px solid var(--line);border-radius:8px}
-.space-editor{max-width:650px}.space-fields{display:grid;gap:8px;min-width:0;border:1px solid var(--line)}
+.space-editor{max-width:650px}.space-editor>fieldset{border:0;padding:0}.space-fields{display:grid;gap:8px;min-width:0;border:1px solid var(--line)}
 .space-editor textarea{display:block;resize:vertical;width:100%}.space-viewer .actions button,.space-heading button,.space-editor button{display:inline-flex;align-items:center;gap:5px;justify-content:center}
 .space-banner{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding:8px 14px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
 .space-message-link{color:var(--text);text-underline-offset:3px}
@@ -359,12 +359,19 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   const linkedTasks = useTaskPages(get, activeId);
   const { refresh: refreshTasks } = workspaceTasks;
   const { refresh: refreshLinkedTasks } = linkedTasks;
-  const [taskTitle, setTaskTitle] = useState("");
+  const [taskDrafts, setTaskDrafts] = useState(() => new Map<string | null, Draft>());
+  const taskChannelId = view === "linked-tasks" ? activeId : null;
+  const taskDraft = taskDrafts.get(taskChannelId);
+  const [addingTasks, setAddingTasks] = useState<ReadonlySet<string | null>>(() => new Set());
+  const taskRequests = useRef(new Set<string | null>());
   const [docs, setDocs] = useState<Doc[]>(DEMO ? [{ id: "doc1", channelId: "c1", name: "seal-report.md", kind: "markdown", mime: "text/markdown", size: 128, sha256: "demo" }] : []);
   const [stageDoc, setStageDoc] = useState<Doc | null>(null);
   const [stageText, setStageText] = useState("");
   const [presentBanner, setPresentBanner] = useState<Doc | null>(null);
   const [spaceTarget, setSpaceTarget] = useState<SpaceRef | null>(null);
+  const [spaceDrafts, setSpaceDrafts] = useState(() => new Map<string, Map<string | null, SpaceDraft>>());
+  const [spaceSaves, setSpaceSaves] = useState<ReadonlySet<string>>(() => new Set());
+  const spaceRequests = useRef(new Set<string>());
   const [spaceBanner, setSpaceBanner] = useState<SpaceSummary | null>(null);
   const [spaceRevision, setSpaceRevision] = useState(0);
   const deepLink = useRef(parseSpaceLink(`${location.pathname}${location.search}`));
@@ -478,7 +485,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
   }, [markVisibleMessages]);
 
   const openChannel = (id: string) => {
-    setActiveId(id); setSidebar(false); setView("chat"); setTaskTitle("");
+    setActiveId(id); setSidebar(false); setView("chat");
     if (activeId !== id) stickToBottom.current = true;
     closeThread(); closeDoc(); setPresentBanner(null); setSpaceBanner(null); setSpaceTarget(null);
   };
@@ -628,7 +635,7 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
     setMemberId(""); setMemberRole("member"); await refreshMembers(activeId);
   };
   const changeView = (next: View) => {
-    setView(next); setSidebar(false); closeThread(); closeDoc(); setError(""); setTaskTitle("");
+    setView(next); setSidebar(false); closeThread(); closeDoc(); setError("");
     if (next === "tasks") void refreshTasks().catch(report);
     if (next === "linked-tasks") void refreshLinkedTasks().catch(report);
     if (next === "approvals") void refreshApprovals().catch(report);
@@ -725,12 +732,26 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
     refreshTasks(), channelId && activeRef.current === channelId ? refreshLinkedTasks() : undefined,
   ]);
   const createTask = async () => {
-    if (!taskTitle.trim() || (view !== "tasks" && (view !== "linked-tasks" || !activeId))) return;
-    const channelId = view === "linked-tasks" ? activeId : null;
-    if (DEMO) { setDemoTasks((ts) => [...ts, { id: `t${Date.now()}`, channelId, title: taskTitle, assigneeId: user.id, status: "open", dueAt: null, checklist: [] }]); }
-    else await sendPost("/api/tasks", { channelId, title: taskTitle, assigneeId: user.id });
-    setTaskTitle((current) => current === taskTitle ? "" : current);
-    await refreshTaskViews(channelId);
+    if (!taskDraft?.text.trim() || (view !== "tasks" && (view !== "linked-tasks" || !taskChannelId))) return;
+    const channelId = taskChannelId;
+    if (taskRequests.current.has(channelId)) return;
+    taskRequests.current.add(channelId);
+    setAddingTasks(new Set(taskRequests.current));
+    try {
+      const title = taskDraft.text.trim();
+      if (DEMO) { setDemoTasks((ts) => [...ts, { id: `t${Date.now()}`, channelId, title, assigneeId: user.id, status: "open", dueAt: null, checklist: [] }]); }
+      else await sendPost("/api/tasks", { channelId, title, assigneeId: user.id });
+      setTaskDrafts((current) => {
+        if (current.get(channelId) !== taskDraft) return current;
+        const next = new Map(current);
+        next.delete(channelId);
+        return next;
+      });
+      await refreshTaskViews(channelId);
+    } finally {
+      taskRequests.current.delete(channelId);
+      setAddingTasks(new Set(taskRequests.current));
+    }
   };
   const patchTask = async (task: Task, patch: any) => {
     if (DEMO) { setDemoTasks((ts) => ts.map((x) => x.id === task.id ? { ...x, ...patch } : x)); return; }
@@ -861,7 +882,28 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
             <button onClick={() => setSpaceBanner(null)}>Dismiss</button></div>
         </div>}
         {view === "spaces" && activeId && <SpacesPanel key={activeId} channelId={activeId} target={spaceTarget} revision={spaceRevision}
-          select={setSpaceTarget} get={get} post={sendPost} />}
+          select={setSpaceTarget} get={get} post={sendPost} drafts={spaceDrafts.get(activeId)}
+          saving={spaceSaves.has(JSON.stringify([activeId, spaceTarget?.id ?? null]))}
+          saveDraft={async (draft, path, body) => {
+            const key = JSON.stringify([activeId, draft.target?.id ?? null]);
+            if (spaceRequests.current.has(key)) return null;
+            spaceRequests.current.add(key);
+            setSpaceSaves(new Set(spaceRequests.current));
+            try { return await sendPost(path, body); }
+            finally {
+              spaceRequests.current.delete(key);
+              setSpaceSaves(new Set(spaceRequests.current));
+            }
+          }}
+          changeDraft={(id, next, expected) => setSpaceDrafts((current) => {
+            const channelDrafts = current.get(activeId);
+            if (expected && channelDrafts?.get(id) !== expected) return current;
+            const items = new Map(channelDrafts);
+            if (next) items.set(id, next); else items.delete(id);
+            const updated = new Map(current);
+            if (items.size) updated.set(activeId, items); else updated.delete(activeId);
+            return updated;
+          })} />}
         {view === "approvals" && <ApprovalQueue approvals={approvals} nameOf={nameOf} decide={decideApproval} />}
         {view === "agent" && <div className="panel"><div className="settings-band"><h2>My Bot</h2></div>
           {!DEMO && <AgentControls admin={user.role === "admin"} channels={channels} get={get} post={sendPost} />}
@@ -880,8 +922,15 @@ function Workspace({ user, themeSwitcher, onLogout }: { user: User; themeSwitche
             </div>))}
           {taskFeed.page.nextCursor && <button disabled={taskFeed.loading} onClick={() => act(taskFeed.loadMore)}>Load more tasks</button>}
           {(view === "tasks" || activeId) && <form className="fields" onSubmit={(e) => { e.preventDefault(); act(createTask); }}>
-            <label>New task<input value={taskTitle} onChange={(e) => setTaskTitle(e.target.value)} required /></label>
-            <div><button className="primary">Add task</button></div>
+            <label>New task<input value={taskDraft?.text ?? ""} maxLength={280} onChange={(e) => {
+              const text = e.target.value;
+              setTaskDrafts((current) => {
+                const next = new Map(current);
+                if (text) next.set(taskChannelId, { text }); else next.delete(taskChannelId);
+                return next;
+              });
+            }} required /></label>
+            <div><button className="primary" disabled={addingTasks.has(taskChannelId)}>Add task</button></div>
           </form>}
         </div>}
         {presentBanner && <div className="card banner" role="alert">

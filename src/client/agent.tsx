@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 type Channel = { id: string; name: string | null; kind: string };
 type Bot = { id: string; name: string; killed: boolean };
 type Model = { kind: "luna" | "byok"; baseUrl: string | null; model: string | null };
-type Companion = { id: string; name: string; channelIds: string[]; scopes: string[]; revokedAt: number | null };
+type Companion = { id: string; name: string; channelIds: string[]; scopes: string[]; revokedAt: number | null; mcpEnabled: boolean };
 type Audit = { id: number; action: string; target: string | null; at: number };
 const grants = {
   "chat.write": "Allow posting",
@@ -16,6 +16,7 @@ const grants = {
   "space.read": "Read Spaces",
   "space.write": "Build and present Spaces",
   "destructive.request": "Request destructive approvals",
+  "suggest.write": "Suggest channels or tasks via companion HTTP",
 } as const;
 type Grant = keyof typeof grants;
 type Props = {
@@ -97,7 +98,8 @@ export function AgentControls({ admin, channels, get, post }: Props) {
       <h3>Companions</h3>
       {companions.map((c) => <div className="task" key={c.id}>
         <span>{c.name} · {c.revokedAt !== null ? "Revoked" : c.scopes.some((s) => s !== "read" && s !== "chat.write")
-          ? c.scopes.join(", ") : c.scopes.includes("chat.write") ? "Read + post" : "Read only"}</span>
+          ? c.scopes.join(", ") : c.scopes.includes("chat.write") ? "Read + post" : "Read only"}
+          {c.revokedAt === null && !c.mcpEnabled && " · Legacy HTTP only"}</span>
         {c.revokedAt === null && <button disabled={busy} onClick={() => void act(async () => {
           await post(`/api/bot/companions/${c.id}/revoke`, {});
           if (credential?.id === c.id) setCredential(null);
@@ -119,7 +121,7 @@ export function AgentControls({ admin, channels, get, post }: Props) {
               onChange={(e) => setScopeChannels((ids) => e.target.checked ? [...ids, c.id] : ids.filter(id => id !== c.id))} /> {c.name}
           </label>)}
         </fieldset>
-        <fieldset disabled={busy}><legend>MCP grants</legend>
+        <fieldset disabled={busy}><legend>Companion grants</legend>
           {(Object.entries(grants) as [Grant, string][]).map(([scope, label]) => <label key={scope}>
             <input type="checkbox" checked={permissions.includes(scope)} onChange={(e) => {
               const checked = e.target.checked;

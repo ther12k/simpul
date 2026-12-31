@@ -326,7 +326,19 @@ describe("daily model budget", () => {
     db.close();
   });
 
-  test("mixed-zero provider usage blocks an overrun without releasing the reservation", async () => {
+  test("zero completion usage cannot refund a response that contains output", async () => {
+    const { bot, db, channels, channelId, botId } = setup(scripted([{
+      content: "Completed", usage: { promptTokens: 5, completionTokens: 0 },
+    }]), { dailyTokenCap: 5000, maxOutputTokens: 5000 });
+    try {
+      const posted = channels.postMessage({ channelId, authorId: "u1", body: "Budget", mentionUserIds: [botId] });
+      if ("error" in posted) throw new Error(posted.error);
+      expect(await bot.runJob(bot.enqueueForMessage(posted.message)[0]!.jobId)).toEqual({ status: "done" });
+      expect(db.query("SELECT tokens FROM bot_daily_usage").values()).toEqual([[5000]]);
+    } finally { db.close(); }
+  });
+
+  test("partial or inconsistent provider usage records reported overruns without refunding the reservation", async () => {
     let reservedPrompt = 0;
     const adapter = openAIAdapter({
       baseUrl: "https://example.test/v1", model: "test", apiKey: "test",
@@ -338,7 +350,7 @@ describe("daily model budget", () => {
           choices: [{ message: { content: "Must not be posted", tool_calls: [
             { id: "late", function: { name: "task__create", arguments: '{"title":"Must not be created"}' } },
           ] } }],
-          usage: { prompt_tokens: 0, completion_tokens: 17, total_tokens: 17 },
+          usage: { prompt_tokens: 0, completion_tokens: 17, total_tokens: 8 },
         });
       }, { preconnect: fetch.preconnect }),
     });
@@ -350,7 +362,7 @@ describe("daily model budget", () => {
     expect(await bot.runJob(bot.enqueueForMessage(source.message)[0]!.jobId)).toEqual({
       status: "failed", reason: "model_budget_overrun",
     });
-    expect(db.query("SELECT tokens,cost_micros FROM bot_daily_usage").values()).toEqual([[reservedPrompt + 16, reservedPrompt + 32]]);
+    expect(db.query("SELECT tokens,cost_micros FROM bot_daily_usage").values()).toEqual([[reservedPrompt + 17, reservedPrompt + 34]]);
     expect(db.query("SELECT COUNT(*) FROM messages").values()).toEqual([[1]]);
     expect(db.query("SELECT id FROM tasks").all()).toEqual([]);
     db.close();
@@ -439,4 +451,31 @@ describe("daily model budget", () => {
     expect(db.query("SELECT id FROM tasks").all()).toEqual([]);
     db.close();
   });
+});
+
+test("a changed trigger cannot start or authorize late effects from an in-flight job", async () => {
+  const reply = Promise.withResolvers<ModelReply>();
+  let modelCalls = 0;
+  const { db, bot, channels, channelId } = setup({
+    chat: () => { modelCalls++; return reply.promise; },
+  });
+  try {
+    const post = (body: string) => {
+      const msg = channels.postMessage({ channelId, authorId: "u1", body });
+      if ("error" in msg) throw new Error(msg.error);
+      return { message: msg.message, job: bot.enqueueForMessage(msg.message)[0]! };
+    };
+    const early = post("@RizkyBot first instruction");
+    expect(channels.changeMessage(channelId, "u1", early.message.id, "Edited before dispatch")).toHaveProperty("message");
+    expect(await bot.runJob(early.job.jobId)).toMatchObject({ reason: "trigger_changed" });
+    expect(modelCalls).toBe(0);
+    const late = post("@RizkyBot second instruction");
+    const running = bot.runJob(late.job.jobId);
+    expect(modelCalls).toBe(1);
+    expect(channels.changeMessage(channelId, "u1", late.message.id)).toHaveProperty("message");
+    reply.resolve({ content: "Stale reply", toolCalls: [{ id: "1", name: "task.create", args: { title: "Stale task" } }] });
+    expect(await running).toMatchObject({ reason: "trigger_changed" });
+    expect(db.query("SELECT id FROM tasks").all()).toEqual([]);
+    expect(db.query("SELECT COUNT(*) FROM messages").values()).toEqual([[2]]);
+  } finally { db.close(); }
 });

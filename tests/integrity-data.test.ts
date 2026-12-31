@@ -143,3 +143,24 @@ test("invalid restore leaves existing DB and files unchanged", async () => {
     expect(readFileSync(join(files, "original.txt"), "utf8")).toBe("original file");
   } finally { s.close(); }
 });
+
+test("restore requires an exact inventory, even for an extra file with valid bytes", async () => {
+  const s = workspace();
+  try {
+    const doc = await s.docs.upload({ channelId: s.id, uploaderId: "u1", name: "note.txt", declaredMime: "text/plain",
+      bytes: new TextEncoder().encode("Referenced content") });
+    expect(doc.doc).toBeDefined();
+    const source = join(s.dir, "backup");
+    const manifest = backup(s.dbPath, s.docs.dir, source);
+    const entry = manifest.files[0]!;
+    const extra = { ...entry, name: "unreferenced.txt" };
+    writeFileSync(join(source, "files", extra.name), readFileSync(join(source, "files", entry.name)));
+    writeFileSync(join(source, "manifest.json"), JSON.stringify({ ...manifest, files: [entry, extra] }));
+    const target = join(s.dir, "existing.db");
+    const files = join(s.dir, "existing-files");
+    writeFileSync(target, "original");
+    expect(() => restore(source, target, files)).toThrow("Backup inventory differs from database documents");
+    expect(readFileSync(target, "utf8")).toBe("original");
+    expect(existsSync(files)).toBe(false);
+  } finally { s.close(); }
+});

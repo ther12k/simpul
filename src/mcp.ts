@@ -81,6 +81,10 @@ export function createMcp({ db, channels, authority, attach, tasks, docs, sideba
     if (!c) return Response.json({ error: "Companion token required" }, {
       status: 401, headers: { "www-authenticate": "Bearer" },
     });
+    if (!c.mcpEnabled) {
+      authority.audit(c.id, c.ownerId, "authority.mcp_deny", undefined, { reason: "MCP access not granted" });
+      return Response.json({ error: "MCP access not granted; attach a new companion" }, { status: 403 });
+    }
     if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
     const server = new McpServer({ name: "simpul", version: "1.0.0" }, {
       instructions: "Simpul workspace. Use channel.list to find granted conversations. Destructive requests require the human owner's approval in Simpul. Tools cannot approve requests or control a viewer.",

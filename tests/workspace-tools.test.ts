@@ -11,6 +11,7 @@ import { createChannels } from "../src/channels";
 import { openDb } from "../src/db";
 import { createEventHub } from "../src/events";
 import { createSpaces } from "../src/spaces";
+import { migrateAttach } from "../src/attach";
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
@@ -189,6 +190,33 @@ test("MCP operates channels, groups, messages, tasks, documents, members and Spa
   expect(hub.replay("bob", 0).some((e) => e.type === "space.presented")).toBe(false);
 });
 
+test("pre-MCP read/chat grants stay HTTP-only and suggestions need a current explicit grant", async () => {
+  const s = await fixture();
+  const legacy = await s.attach();
+  const enabled = await s.attach(["read", "task.read"]);
+  s.db.exec("ALTER TABLE companions DROP COLUMN mcp_enabled");
+  migrateAttach(s.db);
+  const action = (token: string, action: string, args: object) => fetch(new URL("/api/companion/action", s.server.url), {
+    method: "POST", headers: { ...rpcHeaders, authorization: `Bearer ${token}` }, body: JSON.stringify({ action, args }),
+  });
+  const ping = await fetch(new URL("/mcp", s.server.url), {
+    method: "POST", headers: { ...rpcHeaders, authorization: `Bearer ${legacy.token}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+  });
+  expect(ping.status).toBe(403);
+  expect((await action(legacy.token, "message.list", { channelId: s.channel })).status).toBe(200);
+  const args = { channelId: s.channel, title: "Reviewed handoff" };
+  expect((await action(legacy.token, "suggest.task.create", args)).status).toBe(403);
+  expect(await (await s.connect(enabled.token)).call("task.list", { channelId: s.channel })).toMatchObject({ tasks: [] });
+  const suggester = await s.attach(["read", "suggest.write"]);
+  const pending = await action(suggester.token, "suggest.task.create", args);
+  expect(pending.status).toBe(202);
+  const { approvalId } = await pending.json() as { approvalId: string };
+  s.db.query("DELETE FROM principal_scopes WHERE principal_id=? AND scope='suggest.write'").run(suggester.companion.id);
+  expect((await s.request(`/api/approvals/${approvalId}/approve`, s.alice, "POST", {})).status).toBe(403);
+  expect(s.db.query("SELECT id FROM tasks").all()).toEqual([]);
+});
+
 test("destructive MCP calls require exact, one-shot human approvals and recheck current authority", async () => {
   const s = await fixture();
   const { token, companion } = await s.attach([...MCP_SCOPES]);
@@ -324,11 +352,18 @@ test("personal bot builds, shares and presents a Space from owner instructions",
         expect(tools).toContain("space.create");
         return { toolCalls: [{ id: "build", name: "space.create", args: { content: brief } }] };
       case 2: {
-        const spaceId = JSON.parse(user.slice("Tool results:\n".length)).results[0].result.space.id;
+        const envelope = JSON.parse(user.slice("Tool results:\n".length));
+        expect(envelope.instruction).toMatchObject({ provenance: "owner_instruction", body: "Build and present a handoff" });
+        expect(envelope.results[0]).toEqual({ tool: "space.create", provenance: "tool_acknowledgment",
+          result: { space: { id: expect.any(String), channelId: s.channel, version: 1 } } });
+        const spaceId = envelope.results[0].result.space.id;
         return { toolCalls: [{ id: "share", name: "space.share", args: { spaceId } },
           { id: "present", name: "space.present", args: { spaceId, scope: "self" } }] };
       }
-      default: return {};
+      default:
+        expect(user).not.toContain(brief.title);
+        expect(user).not.toContain(brief.data.summary);
+        return {};
     }
   } };
   const bot = createBot(s.db, channels, { authority, spaces, adapter, debounceMs: 0, maxToolCalls: 5 });
@@ -343,4 +378,34 @@ test("personal bot builds, shares and presents a Space from owner instructions",
     { actorId: profile.id, targetUserId: "alice", payload: { scope: "self", space: { title: "Handoff" } } },
   ]);
   expect(hub.replay("bob", 0).some((e) => e.type === "space.presented")).toBe(false);
+});
+
+test("a Space rollback returns only a version acknowledgment to the model", async () => {
+  const s = await fixture();
+  const path = `/api/channels/${s.channel}/spaces`;
+  const { space } = await s.write(path, brief);
+  await s.write(`${path}/${space.id}`, { expectedVersion: 1, content: { ...brief, title: "Latest" } });
+  const hub = createEventHub(s.db);
+  const channels = createChannels(s.db, hub);
+  const authority = createAuthority(s.db, { hub });
+  const spaces = createSpaces(s.db, channels, authority, hub);
+  let turns = 0;
+  const bot = createBot(s.db, channels, { authority, spaces, debounceMs: 0, adapter: {
+    async chat({ user }) {
+      if (!turns++) return { toolCalls: [{ id: "restore", name: "space.rollback",
+        args: { spaceId: space.id, expectedVersion: 2, version: 1 } }] };
+      expect(user).not.toContain(brief.title);
+      expect(user).not.toContain(brief.data.summary);
+      expect(JSON.parse(user.slice("Tool results:\n".length)).results[0].result)
+        .toEqual({ space: { id: space.id, channelId: s.channel, version: 3 } });
+      return {};
+    },
+  } });
+  const profile = bot.ensureBot("alice")!;
+  channels.addMemberAsSystem(s.channel, profile.id);
+  const posted = channels.postMessage({ channelId: s.channel, authorId: "alice", body: "Restore version one", mentionUserIds: [profile.id] });
+  if ("error" in posted) throw new Error(posted.error);
+  expect(await bot.runJob(bot.enqueueForMessage(posted.message)[0]!.jobId)).toEqual({ status: "done" });
+  expect(turns).toBe(2);
+  expect(spaces.get({ channelId: s.channel, actorId: "alice" }, space.id)).toMatchObject({ space: { ...brief, version: 3 } });
 });

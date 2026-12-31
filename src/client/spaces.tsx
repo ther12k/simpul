@@ -1,13 +1,18 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { History, Pencil, Plus, Presentation, Share2, X } from "lucide-react";
 import type { Space, SpaceContent } from "../space-templates";
 
 export type SpaceRef = { channelId: string; id: string; version?: number };
 export type SpaceSummary = Omit<Space, "data">;
+export type SpaceDraft = { target: SpaceRef | null; content: SpaceContent };
 type HistoryPage = { currentVersion: number; versions: { version: number; updatedAt: number }[]; nextBefore: number | null };
 type Props = {
   channelId: string; target: SpaceRef | null; revision: number; select: (target: SpaceRef | null) => void;
   get: (path: string) => Promise<any>; post: (path: string, body: unknown) => Promise<any>;
+  drafts?: ReadonlyMap<string | null, SpaceDraft>;
+  saving: boolean;
+  saveDraft: (draft: SpaceDraft, path: string, body: unknown) => Promise<{ space: Space } | null>;
+  changeDraft: (id: string | null, next: SpaceDraft | null, expected?: SpaceDraft) => void;
 };
 
 const kinds = { brief: "Brief", checklist: "Checklist", metrics: "Metrics" } as const;
@@ -34,6 +39,7 @@ function SpaceForm({ draft, update, save, cancel, busy }: {
       <Plus size={14} /> Add {label.toLowerCase()}</button></div>
   </>;
   return <form className="fields space-editor" onSubmit={(e) => { e.preventDefault(); save(); }}>
+    <fieldset className="fields" disabled={busy}>
     <label>Space title<input value={draft.title} maxLength={100} required onChange={(e) => update({ ...draft, title: e.target.value })} /></label>
     <label>Template<select value={draft.template} onChange={(e) => update(blank(e.target.value as SpaceContent["template"], draft.title))}>
       {Object.entries(kinds).map(([kind, label]) => <option key={kind} value={kind}>{label}</option>)}
@@ -58,19 +64,18 @@ function SpaceForm({ draft, update, save, cancel, busy }: {
         <label>Value<input required maxLength={80} value={row.value} onChange={(e) => set({ ...row, value: e.target.value })} /></label>
         <label>Note<input maxLength={280} value={row.note ?? ""} onChange={(e) => set({ ...row, note: e.target.value })} /></label>
       </>)}
-    <div className="actions"><button className="primary" disabled={busy}>Save Space</button><button type="button" onClick={cancel}>Cancel</button></div>
+    <div className="actions"><button className="primary">Save Space</button><button type="button" onClick={cancel}>Discard draft</button></div>
+    </fieldset>
   </form>;
 }
 
-export function SpacesPanel({ channelId, target, revision, select, get, post }: Props) {
+export function SpacesPanel({ channelId, target, revision, select, get, post, drafts, changeDraft, saving, saveDraft }: Props) {
   const path = `/api/channels/${encodeURIComponent(channelId)}/spaces`;
   const selectedId = target?.channelId === channelId ? target.id : undefined;
   const selectedVersion = selectedId ? target?.version : undefined;
   const selectedPath = selectedId ? `${path}/${encodeURIComponent(selectedId)}` : null;
   const [list, setList] = useState<SpaceSummary[] | null>(null);
   const [loaded, setLoaded] = useState<{ key: string; space: Space; history: HistoryPage } | null>(null);
-  const [draft, setDraft] = useState<SpaceContent | null>(null);
-  const [editVersion, setEditVersion] = useState<number | null>(null);
   const [showHistory, setShowHistory] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -78,10 +83,19 @@ export function SpacesPanel({ channelId, target, revision, select, get, post }: 
   const [reload, setReload] = useState(0);
   const [restoreVersion, setRestoreVersion] = useState<number | null>(null);
   const key = `${selectedPath}:${selectedVersion ?? "latest"}`;
+  const draftId = selectedId ?? null;
+  const savedDraft = drafts?.get(draftId);
+  const draft = savedDraft && savedDraft.target?.version === selectedVersion ? savedDraft : null;
   const current = loaded?.key === key ? loaded : null;
   const selected = current?.space;
   const history = current?.history;
   const viewTop = useRef<HTMLHeadingElement>(null);
+  const navigation = useRef<object | null>(null);
+  const inFlight = useRef(false);
+  useLayoutEffect(() => {
+    navigation.current = {};
+    return () => { navigation.current = null; };
+  }, [key]);
 
   useEffect(() => {
     let live = true;
@@ -100,29 +114,39 @@ export function SpacesPanel({ channelId, target, revision, select, get, post }: 
   useEffect(() => { if (selected) viewTop.current?.focus({ preventScroll: true }); }, [selected?.id, selected?.version]);
 
   const run = async (op: () => Promise<void>) => {
-    if (busy) return;
+    if (inFlight.current) return;
+    const location = navigation.current;
+    inFlight.current = true;
     setError(""); setNotice(""); setBusy(true);
     try { await op(); }
-    catch (e) { if (!(e instanceof DOMException && e.name === "AbortError")) setError((e as Error).message); }
-    finally { setBusy(false); }
+    catch (e) { if (location === navigation.current && !(e instanceof DOMException && e.name === "AbortError")) setError((e as Error).message); }
+    finally { inFlight.current = false; if (navigation.current) setBusy(false); }
   };
   const open = (ref: SpaceRef | null) => {
-    setDraft(null); setEditVersion(null); setRestoreVersion(null); setError(""); setNotice("");
+    setRestoreVersion(null); setError(""); setNotice("");
     select(ref);
   };
   const save = () => void run(async () => {
     if (!draft) return;
-    const { space } = await (editVersion === null ? post(path, draft) :
-      post(selectedPath!, { content: draft, expectedVersion: editVersion }));
-    open(space); setReload((i) => i + 1);
+    const location = navigation.current;
+    const result = draft.target === null ? await saveDraft(draft, path, draft.content) :
+      await saveDraft(draft, `${path}/${encodeURIComponent(draft.target.id)}`,
+        { content: draft.content, expectedVersion: draft.target.version });
+    if (!result) return;
+    changeDraft(draftId, null, draft);
+    if (navigation.current === location) { open(result.space); setReload((i) => i + 1); }
   });
 
   return <div className="panel settings-band spaces-panel">
     <div className="actions space-heading"><h3>Spaces</h3>
-      <button className="primary" disabled={busy} onClick={() => { open(null); setDraft(blank("brief")); }}><Plus size={15} /> New Space</button></div>
+      {(!draft || draft.target) && <button className="primary" disabled={busy} onClick={() => {
+        if (!drafts?.has(null)) changeDraft(null, { target: null, content: blank("brief") });
+        open(null);
+      }}><Plus size={15} /> {drafts?.has(null) ? "Resume new Space" : "New Space"}</button>}</div>
     {error && <p role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
-    {draft ? <SpaceForm draft={draft} update={setDraft} busy={busy} save={save} cancel={() => setDraft(null)} /> :
+    {draft ? <SpaceForm draft={draft.content} update={(content) => changeDraft(draftId, { ...draft, content }, draft)}
+      busy={busy || saving} save={save} cancel={() => changeDraft(draftId, null, draft)} /> :
       selected && selectedPath && history ? <section className="space-viewer">
         <header className="actions">
           <div><h4 tabIndex={-1} ref={viewTop}>{selected.title}</h4><span className="meta">{kinds[selected.template]} · v{selected.version}</span></div>
@@ -130,9 +154,14 @@ export function SpacesPanel({ channelId, target, revision, select, get, post }: 
         </header>
         <iframe title={`Space preview: ${selected.title}`} sandbox="" src={`${selectedPath}/html?version=${selected.version}`} />
         <div className="actions">
-          <button disabled={busy || selected.version !== history.currentVersion} onClick={() => {
-            setEditVersion(selected.version); setDraft({ template: selected.template, title: selected.title, data: selected.data } as SpaceContent);
-          }}><Pencil size={14} /> Edit</button>
+          {savedDraft ? <button disabled={busy} onClick={() => open(savedDraft.target)}>
+            <Pencil size={14} /> Resume draft</button> :
+            <button disabled={busy || selected.version !== history.currentVersion} onClick={() => {
+              const ref = { id: selected.id, channelId, version: selected.version };
+              const { id, channelId: _, version, updatedAt, ...content } = selected;
+              changeDraft(id, { target: ref, content });
+              open(ref);
+            }}><Pencil size={14} /> Edit</button>}
           <button disabled={busy} onClick={() => void run(async () => {
             await post(`${selectedPath}/share`, { version: selected.version }); setNotice("Shared in chat.");
           })}><Share2 size={14} /> Share</button>
@@ -151,8 +180,9 @@ export function SpacesPanel({ channelId, target, revision, select, get, post }: 
           </div>)}
           {restoreVersion !== null && <div className="actions">
             <button className="primary" disabled={busy} onClick={() => void run(async () => {
+              const location = navigation.current;
               const { space } = await post(`${selectedPath}/rollback`, { expectedVersion: history.currentVersion, version: restoreVersion });
-              open(space); setReload((v) => v + 1);
+              if (navigation.current === location) { open(space); setReload((v) => v + 1); }
             })}>Confirm restore v{restoreVersion}</button>
             <button onClick={() => setRestoreVersion(null)}>Cancel</button>
           </div>}
@@ -166,7 +196,11 @@ export function SpacesPanel({ channelId, target, revision, select, get, post }: 
     {list === null && !error && <p role="status">Loading Spaces...</p>}
     {!draft && list?.map((space) => <div className="task" key={space.id}>
       <span>{space.title} <span className="meta">{kinds[space.template]} · v{space.version}</span></span>
-      <button onClick={() => open(space)} aria-label={`Open Space ${space.title}`}>Open</button>
+      <div className="actions">
+        {drafts?.has(space.id) && <button disabled={busy} onClick={() => open(drafts.get(space.id)!.target)}
+          aria-label={`Resume draft for ${space.title}`}>Resume draft</button>}
+        <button disabled={busy} onClick={() => open(space)} aria-label={`Open Space ${space.title}`}>Open</button>
+      </div>
     </div>)}
   </div>;
 }

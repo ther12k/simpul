@@ -5,8 +5,8 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 
 const blob = z.object({ size: z.number().int().nonnegative(), sha256: z.string().regex(/^[a-f0-9]{64}$/) });
-const manifestSchema = z.object({ at: z.string(), db: blob,
-  files: z.array(blob.extend({ name: z.string().regex(/^[\w-]+\.[\w-]+$/) })) });
+const storedFile = blob.extend({ name: z.string().regex(/^[\w-]+\.[\w-]+$/) });
+const manifestSchema = z.object({ at: z.iso.datetime(), db: blob, files: z.array(storedFile) });
 type BlobInfo = z.infer<typeof blob>;
 const stat = (path: string) => lstatSync(path, { throwIfNoEntry: false });
 function digest(path: string): BlobInfo {
@@ -25,11 +25,14 @@ function documents(snapshot: string) {
   try {
     const check = db.query("PRAGMA quick_check").values();
     if (check.length !== 1 || check[0]?.[0] !== "ok") throw new Error("Backup database integrity check failed");
+    if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Backup database foreign key check failed");
     if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='documents'").get()) return [];
-    return (db.query("SELECT storage_path,size,sha256 FROM documents").all() as
+    const files = z.array(storedFile).parse((db.query("SELECT storage_path,size,sha256 FROM documents ORDER BY storage_path").all() as
       (BlobInfo & {storage_path: string})[]).map(({ storage_path, ...info }) => ({
-        name: basename(storage_path), ...info,
-      }));
+        name: storage_path, ...info,
+      })));
+    if (new Set(files.map(({ name }) => name)).size !== files.length) throw new Error("Duplicate document storage name");
+    return files;
   } finally { db.close(); }
 }
 
@@ -83,7 +86,9 @@ export function restore(backupDir: string, dbPath: string, filesDir: string) {
     if (info && !(target === filesTarget ? info.isDirectory() : info.isFile()))
       throw new Error(`Invalid restore target: ${target}`);
   }
-  const manifest = manifestSchema.parse(JSON.parse(readFileSync(join(source, "manifest.json"), "utf8")));
+  const manifestPath = join(source, "manifest.json");
+  if (!stat(manifestPath)?.isFile()) throw new Error("Invalid backup manifest");
+  const manifest = manifestSchema.parse(JSON.parse(readFileSync(manifestPath, "utf8")));
   const entries = new Map(manifest.files.map(entry => [entry.name, entry]));
   if (entries.size !== manifest.files.length) throw new Error("Duplicate backup file name");
 
@@ -107,7 +112,9 @@ export function restore(backupDir: string, dbPath: string, filesDir: string) {
     if (!stat(join(source, "files"))?.isDirectory()) throw new Error("Invalid backup file directory");
     for (const entry of manifest.files)
       copyVerified(join(source, "files", entry.name), join(stagedFiles, entry.name), entry);
-    for (const doc of documents(stagedDb)) {
+    const referenced = documents(stagedDb);
+    if (referenced.length !== entries.size) throw new Error("Backup inventory differs from database documents");
+    for (const doc of referenced) {
       const entry = entries.get(doc.name);
       if (!entry || doc.sha256 !== entry.sha256 || doc.size !== entry.size)
         throw new Error(`Backup document missing or inconsistent: ${doc.name}`);

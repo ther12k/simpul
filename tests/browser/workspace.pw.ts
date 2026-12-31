@@ -127,7 +127,8 @@ test("hidden chat keeps unread messages and silent work updates refresh the curr
     await expect(page.getByText("Live handoff", { exact: true })).toBeVisible();
     await expect(rail.getByRole("button", { name: "Tasks", exact: true })).toHaveAttribute("aria-pressed", "true");
 
-    const { token } = await (await write(page, "/api/bot/companions", { name: "Reviewer", channelIds: [channelId] })).json();
+    const { token } = await (await write(page, "/api/bot/companions", { name: "Reviewer", channelIds: [channelId],
+      scopes: ["read", "suggest.write"] })).json();
     expect(token).toMatch(/^simpul_ext_/);
     const suggestion = await page.request.post("/api/companion/action", {
       headers: { authorization: `Bearer ${token}` }, data: {
@@ -414,6 +415,60 @@ test("workspace and linked task pages advance independently beyond the old works
   await expect(last).toHaveCount(0);
 });
 
+test("task drafts stay scoped across navigation and late saves clear only the submitted draft", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto("/?theme=light");
+  await passkey(page);
+  await register(page, "Task Planner");
+  const alpha = await createChannel(page, "Morning dispatch");
+  const beta = await createChannel(page, "Evening dispatch");
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const linked = page.getByRole("main").getByRole("button", { name: /^Linked tasks/ });
+  const workspace = page.getByRole("navigation", { name: "Desktop workspace views" }).getByRole("button", { name: "Tasks", exact: true });
+  const title = page.getByLabel("New task");
+  const openLinked = async (channel: string) => { await button(channel).click(); await linked.click(); };
+  await workspace.click();
+  await title.fill("Review the dispatch log");
+  await openLinked("Morning dispatch");
+  await expect(title).toHaveValue("");
+  await title.fill("Review the dispatch log");
+  await openLinked("Evening dispatch");
+  await expect(title).toHaveValue("");
+  await title.fill("Schedule the evening handoff");
+  await openLinked("Morning dispatch");
+  await expect(title).toHaveValue("Review the dispatch log");
+
+  let notify = () => {}, release = () => {};
+  const sent = new Promise<void>((resolve) => { notify = resolve; });
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/tasks", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    const response = await route.fetch();
+    notify();
+    await released;
+    await route.fulfill({ response });
+  });
+  try {
+    await button("Add task").click();
+    await sent;
+    await workspace.click();
+    await expect(title).toHaveValue("Review the dispatch log");
+  } finally { release(); }
+  await page.unrouteAll({ behavior: "wait" });
+  await expect(title).toHaveValue("Review the dispatch log");
+  await openLinked("Morning dispatch");
+  await expect(title).toHaveValue("");
+  await expect(page.getByText("Review the dispatch log", { exact: true })).toBeVisible();
+  expect((await (await page.request.get("/api/tasks")).json()).tasks).toEqual([
+    expect.objectContaining({ channelId: alpha, title: "Review the dispatch log" }),
+  ]);
+  expect((await write(page, "/api/tasks", { channelId: beta, title: "Confirm the evening manifest" })).status()).toBe(201);
+  await openLinked("Evening dispatch");
+  await expect(title).toHaveValue("Schedule the evening handoff");
+  await expect(page.getByText("Confirm the evening manifest", { exact: true })).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("r6-task-draft-desktop.png"), animations: "disabled" });
+});
+
 test("desktop workspace renders at 1280px in dark and light themes", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto("/?demo&theme=dark");
@@ -586,4 +641,52 @@ test("Spaces edit, restore, share and announce a sandboxed version without forci
     await peer.goto(sharedUrl!);
     await expect(peer.frameLocator('iframe[title="Space preview: Shift handoff"]').getByText(literal, { exact: true })).toBeVisible();
   } finally { await context.close(); }
+});
+
+test("Space drafts keep their channel and base version when switching views", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto("/?theme=light");
+  await passkey(page);
+  await register(page, "Space Editor");
+  const alpha = await createChannel(page, "Dispatch planning");
+  const beta = await createChannel(page, "Depot notes");
+  const path = `/api/channels/${alpha}/spaces`;
+  const existing = { template: "brief", title: "Dispatch handoff",
+    data: { summary: "Confirm the morning dispatch plan.", sections: [] } };
+  const { space } = await (await write(page, path, existing)).json();
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const openSpaces = async (channel: string) => { await button(channel).click(); await button("Spaces").click(); };
+  await openSpaces("Dispatch planning");
+  await button("Open Space Dispatch handoff").click();
+  await button("Edit").click();
+  await page.getByLabel("Summary").fill("Finish the handoff after confirming the updated checklist.");
+  await button("Messages").click();
+  await openSpaces("Depot notes");
+  await button("New Space").click();
+  await page.getByLabel("Space title").fill("Depot checklist");
+  await page.getByLabel("Template").selectOption("checklist");
+  await page.getByLabel("Item label").fill("Confirm equipment is ready");
+  await openSpaces("Dispatch planning");
+  await button("Resume draft for Dispatch handoff").click();
+  await expect(page.getByLabel("Summary")).toHaveValue("Finish the handoff after confirming the updated checklist.");
+  expect((await write(page, `${path}/${space.id}`, { expectedVersion: 1, content: { ...existing,
+    data: { ...existing.data, summary: "The revised plan is confirmed." } } })).status()).toBe(201);
+  await button("Save Space").click();
+  await expect(page.getByRole("alert")).toContainText("Space changed");
+  await expect(page.getByLabel("Summary")).toHaveValue("Finish the handoff after confirming the updated checklist.");
+  await button("Discard draft").click();
+  await openSpaces("Depot notes");
+  await expect(page.getByLabel("Space title")).toHaveValue("Depot checklist");
+  await expect(page.getByLabel("Item label")).toHaveValue("Confirm equipment is ready");
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  await page.screenshot({ path: testInfo.outputPath("r6-space-draft-mobile.png"), animations: "disabled" });
+  await button("Save Space").click();
+  await expect(page.frameLocator('iframe[title="Space preview: Depot checklist"]').getByText("Confirm equipment is ready")).toBeVisible();
+  expect((await (await page.request.get(`/api/channels/${beta}/spaces`)).json()).spaces).toEqual([
+    expect.objectContaining({ title: "Depot checklist", version: 1 }),
+  ]);
+  expect((await (await page.request.get(`${path}/${space.id}`)).json()).space).toMatchObject({
+    version: 2, data: { summary: "The revised plan is confirmed." },
+  });
 });

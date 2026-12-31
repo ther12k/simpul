@@ -5,7 +5,8 @@ import { createAuth, ORIGIN, type Role } from "./auth";
 import { createChannels } from "./channels";
 import { createEventHub } from "./events";
 import { createBot, type BotOpts } from "./bot";
-import { createAuthority, MCP_SCOPES } from "./authority";
+import { createModelBudget } from "./bot-budget";
+import { createAuthority, COMPANION_SCOPES } from "./authority";
 import { createTasks } from "./tasks";
 import { createDocs, MAX_DOC_BYTES } from "./docs";
 import { createAttach, type AttachOpts } from "./attach";
@@ -98,11 +99,12 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
   const authority = createAuthority(db, { hub });
   const tasks = createTasks(db, authority, { hub });
   const docs = createDocs(db, hub, authority);
-  const attach = createAttach(db, channels, authority, attachOpts);
+  const budget = botOpts.budget ?? createModelBudget(db, botOpts.now ?? Date.now, botOpts);
+  const attach = createAttach(db, channels, authority, { ...attachOpts, budget });
   const sidebar = createSidebar(db, channels, hub);
   const spaces = createSpaces(db, channels, authority, hub);
   const mcp = createMcp({ db, channels, authority, attach, tasks, docs, sidebar, spaces, origin: ORIGIN });
-  const bot = createBot(db, channels, { ...botOpts, authority, tasks, docs, spaces,
+  const bot = createBot(db, channels, { ...botOpts, budget, authority, tasks, docs, spaces,
     adapterFor: botOpts.adapterFor ?? (botOpts.adapter ? undefined : attach.adapterFor) });
   channels.onMessagePosted(bot.enqueueForMessage);
   /** Execute an approved Tier3 action with its stored exact args only. */
@@ -757,7 +759,7 @@ export function createApp(db = openDb(), botOpts: BotOpts = {}, attachOpts: Atta
       POST: route({ before: [csrf, sessions.guard()],
         body: z.object({ name: z.string().trim().min(1).max(80),
           channelIds: z.array(z.string().min(1)).max(100),
-          scopes: z.array(z.enum(MCP_SCOPES)).max(MCP_SCOPES.length).optional() }),
+          scopes: z.array(z.enum(COMPANION_SCOPES)).max(COMPANION_SCOPES.length).optional() }),
         handler: (ctx) => {
           const r = attach.attachCompanion(ctx.session!.data.userId, ctx.body as any);
           if ("error" in r) return fail(r);

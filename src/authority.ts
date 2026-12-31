@@ -14,6 +14,7 @@ export type Tier = 1 | 2 | 3;
 
 export const MCP_SCOPES = ["read", "chat.write", "task.read", "task.write", "doc.read", "doc.write", "structure.write",
   "sidebar.write", "space.read", "space.write", "destructive.request"] as const;
+export const COMPANION_SCOPES = [...MCP_SCOPES, "suggest.write"] as const;
 
 export const ACTION_TIERS: Record<string, Tier> = {
   "channel.list": 1, "channel.read": 1, "message.list": 1, "message.search": 1,
@@ -195,7 +196,8 @@ export function createAuthority(db: Database, opts: { now?: () => number; hub?: 
     const scope = ACTION_SCOPE[action]!;
     if (p?.type !== "bot_external" || !p.owner_id || !db.query(`SELECT 1 FROM companions c
       JOIN users owner ON owner.id=c.owner_id JOIN users agent ON agent.id=c.id
-      WHERE c.id=? AND c.owner_id=? AND c.revoked_at IS NULL`).get(actorId, p.owner_id)) return deny("Inactive companion");
+      WHERE c.id=? AND c.owner_id=? AND c.revoked_at IS NULL AND c.mcp_enabled=1`).get(actorId, p.owner_id))
+      return deny("Inactive companion or MCP access not granted");
     const owner = principal(p.owner_id);
     if (owner && owner.type !== "human") return deny("Owner is not human");
     const scopes = scopesOf(actorId);
@@ -215,6 +217,17 @@ export function createAuthority(db: Database, opts: { now?: () => number; hub?: 
       if (roles && !roles.some((role) => role === member.role)) return deny(`Owner requires role ${roles.join("/")}`);
     }
     return { allow: true, tier, needsApproval: tier === 3 };
+  }
+
+  function companionSuggestionDenial(actorId: string, ownerId: string, channelId: string | null) {
+    if (!db.query("SELECT 1 FROM companions WHERE id=? AND owner_id=? AND revoked_at IS NULL").get(actorId, ownerId))
+      return "Companion no longer active";
+    if (!scopesOf(actorId).includes("suggest.write")) return "Missing scope suggest.write";
+    if (channelId !== null && !db.query(`SELECT 1 FROM companion_channels a JOIN channels c ON c.id=a.channel_id
+        WHERE a.companion_id=? AND a.channel_id=? AND c.kind!='dm'`).get(actorId, channelId))
+      return "Channel not in companion allowlist";
+    const check = authorize({ actorId, action: "channel.read", channelId });
+    return check.allow ? null : check.reason;
   }
 
   // ---- approvals: exact args, consume-once, 15 min ----
@@ -317,12 +330,8 @@ export function createAuthority(db: Database, opts: { now?: () => number; hub?: 
       if (!check.allow) return denied(check.reason);
     } else if (requester.type === "bot_external" && COMPANION_SUGGESTIONS.has(r.action)) {
       if (r.action === "task.create" && channelId === null) return denied("Companion task needs an allowed channel");
-      const active = db.query("SELECT 1 FROM companions WHERE id=? AND owner_id=? AND revoked_at IS NULL")
-        .get(requester.id, approverId);
-      const check = authorize({ actorId: requester.id, action: "channel.read", channelId });
-      if (!active || !check.allow || (channelId !== null && !db.query(
-        "SELECT 1 FROM companion_channels WHERE companion_id=? AND channel_id=?").get(requester.id, channelId)))
-        return denied("Companion no longer has access");
+      const reason = companionSuggestionDenial(requester.id, approverId, channelId);
+      if (reason) return denied(reason);
       actorId = approverId;
     } else return denied("Requester cannot execute this approval");
     const check = authorize({ actorId: approverId, action: r.action, channelId, requireRole });
@@ -366,7 +375,7 @@ export function createAuthority(db: Database, opts: { now?: () => number; hub?: 
     return { approval: getApproval(id)! };
   }).immediate;
 
-  return { authorize, authorizeMcp, ensurePrincipal, principal, scopesOf, audit,
+  return { authorize, authorizeMcp, companionSuggestionDenial, ensurePrincipal, principal, scopesOf, audit,
     requestApproval, getApproval, listApprovals, approve, reject, APPROVAL_TTL_MS };
 }
 export type Authority = ReturnType<typeof createAuthority>;

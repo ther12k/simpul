@@ -55,17 +55,22 @@ bootstrap again. No email/password recovery by design in phase 1.
 - External companion: `POST /api/bot/companions` (token shown once), then
   `Authorization: Bearer <token>` on `/api/companion/action`. Read/post
   selected channels only while the owner remains a member. Internal actions
-  return 403; channel and task creation suggestions require owner approval.
+  return 403. Grant `suggest.write` explicitly to allow channel and task
+  creation suggestions; those still require owner approval.
 - Only messages authored by the bot's owner can instruct tools. Messages
   from others and tool-read data can inform a reply but cannot authorize
   further tool use. Approval rechecks scope, membership, roles, and the bot's
   kill switch before executing the stored arguments.
 - The worker polls SQLite for due jobs. Mentions in the same conversation
   debounce for two seconds; at most three runs compete for durable leases,
-  with one run per bot. Expired leases retry only before a write starts.
+  with one run per bot. A queued job is bound to the message as posted; editing
+  or deleting it invalidates the job rather than changing its instructions.
+  Send a new message to submit a revised instruction. Pre-upgrade queued jobs
+  without a source snapshot must also be resubmitted. Expired leases retry only
+  before a write starts.
   Jobs interrupted after a write are audited and not automatically replayed.
-- Each Luna or BYOK run shares its owner's UTC daily budget, including every
-  model call after a tool result. Set `SIMPUL_BOT_DAILY_TOKEN_CAP` (default
+- Luna, BYOK, and BYOK connection tests share their owner's UTC daily budget,
+  including every model call after a tool result. Set `SIMPUL_BOT_DAILY_TOKEN_CAP` (default
   1,000,000 tokens), `SIMPUL_BOT_DAILY_COST_MICROS` (default 10,000,000
   micro-USD, or $10), and `SIMPUL_BOT_MAX_OUTPUT_TOKENS` (default 1,024 per
   call). `SIMPUL_BOT_DAILY_CAP` still limits jobs separately.
@@ -74,6 +79,8 @@ bootstrap again. No email/password recovery by design in phase 1.
   default to 5,000 and 20,000 micro-USD per 1,000 tokens. Set both rates
   at or above the most expensive enabled model, including BYOK. Calls without
   reliable usage, including timeouts, keep their conservative reservation.
+  User-configured BYOK endpoints cannot refund reservations; reported overruns
+  are charged and their results are blocked.
 - Document tools send metadata and taint-wrapped text, never signed viewer
   links. Signed links pasted into a prompt or document are removed before a
   model call.
@@ -128,7 +135,10 @@ and unlinked personal tasks are never exposed. New channels created using
 | `destructive.request` | In addition to the relevant write grant, request deletion, member removal or a role change |
 
 The default token remains `read` + `chat.write`; the legacy companion HTTP
-endpoint does not inherit additional grants. `doc.upload` accepts standard
+endpoint does not inherit MCP grants. `suggest.write` authorizes suggestions
+only on legacy HTTP, not MCP writes. Existing read/chat tokens without evidence
+of MCP opt-in remain HTTP-only after upgrade; reattach to enable MCP and revoke
+the old token when it is no longer used. `doc.upload` accepts standard
 base64 and the same file types and 10 MiB limit as the web app. `doc.read` puts
 base64 bytes in `structuredContent.data` rather than issuing a signed link.
 
@@ -144,6 +154,9 @@ Open a conversation's **Spaces** tab and pick Brief, Checklist, or Metrics.
 Templates accept structured data only. Simpul renders escaped HTML, serves it
 to conversation members, and displays it in a sandboxed iframe. Editing creates
 a new version, and restoring copies an older version without erasing history.
+Unsubmitted Space and task drafts stay in their original conversation or
+workspace view while navigating during the signed-in page session. Space edit
+drafts retain their base version and cannot silently overwrite newer content.
 Share posts a version-specific link in chat. Present announces a version;
 other participants must choose to open it. The personal bot can also present
 privately to its owner, while MCP can only announce to the conversation.
@@ -152,6 +165,10 @@ Ask your personal bot to build, share, or present a Space in its conversation,
 or use `space.templates`, `space.create`, `space.update`, `space.versions`,
 `space.rollback`, `space.share`, and `space.present` over MCP. Template examples
 and schemas are available through `space.templates`.
+
+Browser evidence from an isolated workspace: [desktop linked-task draft](docs/screenshots/r6-task-draft-desktop.png)
+and [mobile Space draft](docs/screenshots/r6-space-draft-mobile.png). CI attaches
+the browser captures to each run as `workspace-browser-screenshots`.
 
 ## Runbook
 - Run: `bun install && bun run build:client && bun run dev` (env: SIMPUL_DB, SIMPUL_FILES_DIR, SIMPUL_LUNA_*)

@@ -6,6 +6,7 @@ import { createChannels } from "../src/channels";
 import { migrateEvents } from "../src/events";
 import { createAuthority } from "../src/authority";
 import { createAttach, encryptSecret, decryptSecret, assertSafeBaseUrl, isPrivateIp } from "../src/attach";
+import { createModelBudget, estimatePromptTokens } from "../src/bot-budget";
 
 const env = { SIMPUL_MASTER_KEY: randomBytes(32).toString("base64") } as NodeJS.ProcessEnv;
 const publicResolve = async () => ["93.184.216.34"];
@@ -80,7 +81,8 @@ describe("slice5 attach", () => {
 
   test("companion read/post allowed only, internal 403 audit, suggest approval, revoke", () => {
     const { db, channels, authority, attach, channelId, otherId } = setup();
-    const r = attach.attachCompanion("u1", { name: "DotCompanion", channelIds: [channelId] }) as any;
+    const r = attach.attachCompanion("u1", { name: "DotCompanion", channelIds: [channelId],
+      scopes: ["read", "chat.write", "suggest.write"] }) as any;
     expect(r.token).toStartWith("simpul_ext_");
     const stored = db.query("SELECT token_hash FROM companions WHERE id=?").get(r.companion.id) as any;
     expect(stored.token_hash).not.toContain(r.token);
@@ -133,7 +135,8 @@ describe("slice5 attach", () => {
 
   test("companion history and suggestions require live owner access and supported exact args", () => {
     const { db, attach, channels, authority, channelId, otherId } = setup();
-    const attached = attach.attachCompanion("u1", { name: "Scout", channelIds: [channelId, channelId] });
+    const attached = attach.attachCompanion("u1", { name: "Scout", channelIds: [channelId, channelId],
+      scopes: ["read", "chat.write", "suggest.write"] });
     if ("error" in attached) throw new Error(attached.error);
     expect(attached.companion.channelIds).toEqual([channelId]);
     const c = attach.authenticateCompanion(`Bearer ${attached.token}`)!;
@@ -153,6 +156,29 @@ describe("slice5 attach", () => {
     expect(authority.approve((suggestion.body as any).approvalId, "u1", () => { throw new Error("must not execute"); }))
       .toMatchObject({ status: 403 });
     db.close();
+  });
+
+  test("BYOK probes share the owner's worker budget and cannot refund reservations", async () => {
+    const { db, channels, authority } = setup();
+    try {
+      const prompt = estimatePromptTokens({ messages: [{ role: "user", content: "ping" }] });
+      const budget = createModelBudget(db, Date.now, { dailyTokenCap: prompt + 2, maxOutputTokens: 1 });
+      budget.reserve("u1", 1, 1);
+      let requests = 0;
+      const attach = createAttach(db, channels, authority, { env, budget, resolve: publicResolve,
+        fetchFn: Object.assign(async () => {
+          requests++;
+          return Response.json({ choices: [{ message: { content: "ok" } }],
+            usage: { prompt_tokens: 1, completion_tokens: 0 } });
+        }, { preconnect: fetch.preconnect }) });
+      const cfg = { baseUrl: "https://api.example.com/v1", model: "m1", apiKey: "sk-test-123" };
+      expect(await attach.testByok("u1", cfg)).toMatchObject({ status: 429, error: "daily_token_cap" });
+      expect(requests).toBe(0);
+      expect(await attach.testByok("u2", cfg)).toHaveProperty("testId");
+      expect(() => budget.reserve("u2", 1, 1)).toThrow("daily_token_cap");
+      expect(db.query("SELECT tokens FROM bot_daily_usage WHERE owner_id='u2'").values()).toEqual([[prompt + 1]]);
+      expect(requests).toBe(1);
+    } finally { db.close(); }
   });
 
   test("BYOK runtime fails closed on changed DNS/policy, with no fallback fetch", async () => {
